@@ -1,12 +1,12 @@
-name: Publier la version web
+name: Publish the web version
 
-# Version web (PWA installable) publiée par GitHub Pages depuis la branche gh-pages
-# (réglage du dépôt : Settings → Pages → Deploy from a branch → gh-pages, / (root)).
-# - main : le site, à la racine : https://<propriétaire>.github.io/Konso/
-# - autre branche : une version de test « Konso Test », dans test/<branche>/ (les / deviennent des -),
-#   avec ses propres données et son propre cache hors ligne : la vraie version n'est jamais touchée.
-# - branche supprimée : son dossier de test est supprimé.
-# Le site est construit par tools/build-web.js (appli de l'APK + web/ : icônes, manifeste, cache hors ligne).
+# Web version (installable PWA) published by GitHub Pages from the gh-pages branch
+# (repository setting: Settings → Pages → Deploy from a branch → gh-pages, / (root)).
+# - main: the site, at the root: https://<owner>.github.io/Konso/
+# - any other branch: a test build "Konso Test", in test/<branch>/ (each / becomes a -), with its
+#   own data and its own offline cache: the real version is never touched.
+# - deleted branch: its test folder is deleted.
+# The site is built by tools/build-web.js (the app of the APK + web/: icons, manifest, offline cache).
 
 on:
   push:
@@ -17,7 +17,7 @@ on:
 permissions:
   contents: write
 
-# Un seul envoi à la fois vers gh-pages, sans en annuler aucun.
+# One push to gh-pages at a time, none of them cancelled.
 concurrency:
   group: gh-pages
   cancel-in-progress: false
@@ -37,7 +37,7 @@ jobs:
         if: github.event_name != 'delete'
         with:
           node-version: '20'
-      - name: Construire le site
+      - name: Build the site
         if: github.event_name != 'delete'
         run: |
           if [ "$BRANCH" = "main" ] || [ "$BRANCH" = "master" ]; then
@@ -45,7 +45,7 @@ jobs:
           else
             node tools/build-web.js "$RUNNER_TEMP/site" --test "$BRANCH"
           fi
-      - name: Publier dans gh-pages
+      - name: Publish to gh-pages
         run: |
           if [ "$EVENT" = "delete" ] && [ "$REF_TYPE" != "branch" ]; then exit 0; fi
           SLUG=$(printf '%s' "$BRANCH" | sed 's#[^A-Za-z0-9._-]#-#g')
@@ -60,12 +60,12 @@ jobs:
             git checkout -q --orphan gh-pages
           fi
           if [ "$EVENT" = "delete" ]; then
-            # Branche supprimée : on retire sa version de test.
+            # Deleted branch: its test build is removed.
             [ -d "test/$SLUG" ] || exit 0
             git rm -rq "test/$SLUG"
             MSG="Remove the web test build of $BRANCH"
           elif [ "$BRANCH" = "main" ] || [ "$BRANCH" = "master" ]; then
-            # main : tout le site est remplacé, sauf les versions de test des branches.
+            # main: the whole site is replaced, except the test builds of the branches.
             find . -mindepth 1 -maxdepth 1 ! -name .git ! -name test -exec rm -rf {} +
             cp -a "$RUNNER_TEMP/site/." .
             MSG="Web version from ${GITHUB_SHA::7}"
@@ -76,11 +76,11 @@ jobs:
             MSG="Web test build of $BRANCH from ${GITHUB_SHA::7}"
           fi
           git add -A
-          if git diff --cached --quiet; then echo "Rien à publier."; exit 0; fi
+          if git diff --cached --quiet; then echo "Nothing to publish."; exit 0; fi
           git commit -qm "$MSG"
           for i in 1 2 3 4; do git push -q origin gh-pages && exit 0; sleep $((i * 5)); done
           exit 1
-      - name: Lien
+      - name: Link
         if: github.event_name != 'delete'
         run: |
           OWNER="${GITHUB_REPOSITORY%%/*}"; REPO="${GITHUB_REPOSITORY#*/}"
@@ -88,4 +88,4 @@ jobs:
           if [ "$BRANCH" != "main" ] && [ "$BRANCH" != "master" ]; then
             URL="${URL}test/$(printf '%s' "$BRANCH" | sed 's#[^A-Za-z0-9._-]#-#g')/"
           fi
-          echo "Version web : $URL (en ligne une à deux minutes après, le temps que GitHub Pages la déploie)" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "Web version: $URL (online one or two minutes later, once GitHub Pages has deployed it)" | tee -a "$GITHUB_STEP_SUMMARY"

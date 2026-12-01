@@ -24,7 +24,8 @@ F-Droid only ships what it builds from source. The recipe deletes the files of
 
 Each release creates a `v<versionName>` tag. With `UpdateCheckMode: Tags ^v[0-9.]+$` and
 `AutoUpdateMode: Version`, F-Droid finds the new tag, copies the last build entry and builds it:
-nothing to do, as long as the build steps do not change. If they change (a new vendored library,
+nothing to do, as long as the build steps do not change. The copy of the recipe here names the last
+release (build entry, `CurrentVersion`); updating it at each release keeps it an exact reference. If they change (a new vendored library,
 another tool), update this recipe here first, check that the F-Droid check workflow is green, then
 send the same change to fdroiddata.
 

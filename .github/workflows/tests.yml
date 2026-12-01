@@ -1,0 +1,40 @@
+name: Tests
+
+# Runs on every push:
+# - "unit": the unit tests of the receipt reading (parse.js) and of the data model (model.js), with
+#   Node's own test runner, no dependencies: node --test test/*.test.js
+# - "browser": the app in Chromium, with a stand-in for the Android bridge (tools/smoke-test.js):
+#   backup file, Back button, wheels, charts, receipt scan result, first launch. Fails on any page error.
+
+on:
+  push:
+    branches: ['**', '!gh-pages'] # gh-pages holds the web version (web.yml), not code
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Unit tests
+        run: node --test test/*.test.js
+
+  browser:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Playwright and Chromium
+        run: |
+          npm install --no-save playwright@1.48.2
+          npx playwright install --with-deps chromium
+      - name: Browser test
+        run: node tools/smoke-test.js

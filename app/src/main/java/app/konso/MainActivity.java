@@ -16,6 +16,7 @@ import android.location.LocationManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.provider.DocumentsContract;
 import android.provider.MediaStore;
 import android.provider.Settings;
@@ -54,22 +55,28 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 
 /**
  * The whole Android side of Konso.
  *
  * The app itself is a web page (assets/www: index.html, app.js, app.css, i18n.js, parse.js) shown in a
  * WebView. This activity:
- * - serves those files from a tiny HTTP server on 127.0.0.1 (a real http:// origin is needed for
- *   localStorage and for the WebAssembly and web worker of the OCR engine);
+ * - serves those files at http://127.0.0.1:<port> (a real http:// origin is needed for localStorage
+ *   and for the WebAssembly and web worker of the OCR engine): the WebView's requests are answered
+ *   from the assets directly (shouldInterceptRequest()), and a tiny HTTP server on that port answers
+ *   any request the WebView would not hand over;
  * - refuses every request to any other host, so the app does not use the internet, with one
  *   exception the user turns on in the Stations tab: the official French fuel price site
  *   (PRICES_HOST) and the OpenStreetMap map tiles of the stations map (TILES_HOST), and only those;
  * - gives the page the phone's position for the stations map, when the user taps "Locate me" and
  *   allows it (onGeolocationPermissionsShowPrompt(), onRequestPermissionsResult());
- * - opens the camera or the gallery when the page asks for a receipt photo (input type="file");
+ * - opens the camera or the gallery when the page asks for a receipt photo (input type="file"); a
+ *   photo taken for the scan is deleted from the phone's pictures once read (Bridge.photoDone());
+ * - passes the Back button to the page, which closes what is open first (onBackPressed());
  * - gives the page a small bridge, window.Android (class Bridge), to choose a backup folder and to
- *   read / write konso.json in it through the Storage Access Framework (works with Google Drive too);
+ *   read / write konso.json in it through the Storage Access Framework (works with Google Drive too),
+ *   writing on a background thread so a slow folder never freezes the app;
  * - colours the status bar and the navigation bar like the page (light or dark theme), so the app
  *   looks like it fills the whole screen (Bridge.setBars()), and in landscape lets the page draw
  *   next to the camera cutout instead of leaving a black band (drawBehindBars(), fitBars(),
@@ -80,9 +87,10 @@ public class MainActivity extends Activity {
     private static final String HOST = "127.0.0.1";
     /**
      * Fixed port: the page's origin (http://127.0.0.1:38917) stays the same between launches, and so
-     * does its localStorage. If the port is taken, any free port is used.
+     * does its localStorage. It never changes, even if another app holds the port: the WebView's
+     * requests are answered from the assets without going through the network.
      */
-    private static final int PREFERRED_PORT = 38917;
+    private static final int PORT = 38917;
     private static final String FILE_NAME = "konso.json";
     /** Test build (APK of a branch, app id app.konso.test): its own port and file, so it never touches the real app's data. */
     private static final int TEST_PORT = 38918;
@@ -109,6 +117,10 @@ public class MainActivity extends Activity {
     private static final int REQ_IMAGE = 2;
     /** Request code of the location permission (stations map, "Locate me"). */
     private static final int REQ_LOCATION = 3;
+    /** Photo taken with the camera for the last receipt scan, deleted once read (deleteLastPhoto()). */
+    private static final String PREF_PHOTO = "photo";
+    /** Links the page may open in the phone's browser: the OpenStreetMap credits of the map. */
+    private static final String OSM_SITE = "openstreetmap.org";
 
     private WebView web;
     /** The page's pending request for the position, answered once the user allowed or refused it. */
@@ -121,6 +133,8 @@ public class MainActivity extends Activity {
     private SharedPreferences prefs;
     private ServerSocket server;
     private final ExecutorService pool = Executors.newFixedThreadPool(4);
+    /** Writes the backup file, one write after the other (Bridge.writeFileAsync()). */
+    private final ExecutorService writer = Executors.newSingleThreadExecutor();
 
     /** Pending answer to the page's file input (receipt photo). */
     private ValueCallback<Uri[]> chooserCallback;
@@ -132,11 +146,12 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         prefs = getSharedPreferences("konso", MODE_PRIVATE);
 
-        int port;
+        // the photo of the last receipt, if the app was closed before it was read
+        deleteLastPhoto();
         try {
-            port = startServer();
+            startServer();
         } catch (IOException e) {
-            port = -1;
+            // the port is taken: the requests are answered from the assets anyway (shouldInterceptRequest)
         }
 
         // In landscape the camera cutout is on a short edge: draw the page there too (the page keeps
@@ -162,12 +177,9 @@ public class MainActivity extends Activity {
             String[] b = bars.split(",");
             if (b.length == 3) applyBars(b[0], b[1], "1".equals(b[2]));
         }
-        root.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
-            @Override
-            public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
-                readCutout(insets);
-                return fitBars(v, insets);
-            }
+        root.setOnApplyWindowInsetsListener((v, insets) -> {
+            readCutout(insets);
+            return fitBars(v, insets);
         });
 
         WebSettings s = web.getSettings();
@@ -185,12 +197,12 @@ public class MainActivity extends Activity {
         web.setWebViewClient(new WebViewClient() {
             @Override
             public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
-                // Only the app itself (the local server) may be loaded: any other host is refused,
-                // so the app has no internet access, except the official fuel price site when the
-                // user has allowed it in the Stations tab.
+                // Only the app itself may be loaded, answered here from the assets: any other host
+                // is refused, so the app has no internet access, except the official fuel price
+                // site and the map tiles when the user has allowed them in the Stations tab.
                 Uri url = request.getUrl();
                 if (HOST.equals(url.getHost())) {
-                    return null;
+                    return url.getPort() == port() ? assetResponse(request) : emptyResponse(403, "Forbidden");
                 }
                 boolean allowedHost = PRICES_HOST.equals(url.getHost()) || TILES_HOST.equals(url.getHost());
                 if (allowedHost && "https".equals(url.getScheme()) && prefs.getBoolean(PREF_ONLINE, false)) {
@@ -201,8 +213,15 @@ public class MainActivity extends Activity {
 
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-                // Links to other sites are not opened.
-                return !HOST.equals(request.getUrl().getHost());
+                // Links to other sites are not opened in the app; the OpenStreetMap credits of the
+                // map open in the phone's browser.
+                Uri u = request.getUrl();
+                if (HOST.equals(u.getHost())) return false;
+                String h = u.getHost() == null ? "" : u.getHost();
+                if ("https".equals(u.getScheme()) && (h.equals(OSM_SITE) || h.endsWith("." + OSM_SITE))) {
+                    openOutside(u);
+                }
+                return true;
             }
         });
 
@@ -236,14 +255,23 @@ public class MainActivity extends Activity {
             }
         });
 
-        if (port < 0) {
-            web.loadData("<html><body><p>Local server could not start. Please restart the app.</p></body></html>",
-                    "text/html", "utf-8");
-        } else if (savedInstanceState != null) {
+        if (savedInstanceState != null) {
             web.restoreState(savedInstanceState);
         } else {
-            web.loadUrl("http://" + HOST + ":" + port + "/index.html");
+            web.loadUrl("http://" + HOST + ":" + port() + "/index.html");
         }
+    }
+
+    /**
+     * Back button: the page closes what is open first (a wheel, a dialog, the car form, another
+     * tab…, see window.onBack in app.js); only when it has nothing left to close does Android leave
+     * the app.
+     */
+    @Override
+    public void onBackPressed() {
+        web.evaluateJavascript("window.onBack ? window.onBack() : false", handled -> {
+            if (!"true".equals(handled)) super.onBackPressed();
+        });
     }
 
     @Override
@@ -254,6 +282,8 @@ public class MainActivity extends Activity {
         } catch (IOException ignored) {
         }
         pool.shutdownNow();
+        // a backup write still running is finished, not cut off
+        writer.shutdown();
     }
 
     @Override
@@ -263,7 +293,7 @@ public class MainActivity extends Activity {
     }
 
     // ------------------------------------------------------------------
-    // Interface files (assets/www) served by a small local HTTP server on 127.0.0.1
+    // Interface files (assets/www), at http://127.0.0.1:<port>
     // ------------------------------------------------------------------
 
     /** APKs built from a branch have the id "app.konso.test" (see app/build.gradle). */
@@ -278,38 +308,56 @@ public class MainActivity extends Activity {
         return isTestBuild() ? TEST_FILE_NAME : FILE_NAME;
     }
 
+    /** Port of the page's origin: PORT, or TEST_PORT for a test build (its own localStorage). */
+    private int port() {
+        return isTestBuild() ? TEST_PORT : PORT;
+    }
+
     /**
-     * Start the server on a background thread and return its port. Each connection is handled by the pool.
+     * Name of the asset of a path of the page ("/vendor/x.js" -> "www/vendor/x.js"), or null for a
+     * path that could leave www/. .gz files are stored as ".gz.bin": otherwise the Android build
+     * tools strip the .gz extension from assets and unpack the file (used by the French OCR model).
      */
-    private int startServer() throws IOException {
-        InetAddress lo = InetAddress.getByName(HOST);
-        try {
-            server = new ServerSocket(isTestBuild() ? TEST_PORT : PREFERRED_PORT, 20, lo);
-        } catch (IOException busy) {
-            server = new ServerSocket(0, 20, lo);
-        }
+    private static String assetName(String path) {
+        if (path == null || path.isEmpty() || path.equals("/")) path = "/index.html";
+        if (path.contains("..")) return null;
+        return "www" + path + (path.endsWith(".gz") ? ".bin" : "");
+    }
+
+    /** Answer a request of the WebView from the assets: GET only, 404 if the file does not exist. */
+    private WebResourceResponse assetResponse(WebResourceRequest request) {
+        if (!"GET".equals(request.getMethod())) return emptyResponse(405, "Method Not Allowed");
+        String path = request.getUrl().getPath();
+        String name = assetName(path);
+        byte[] body = name == null ? null : readAsset(name);
+        if (body == null) return emptyResponse(404, "Not Found");
+        String mime = mimeFor(name.endsWith(".bin") ? name.substring(0, name.length() - 4) : name);
+        Map<String, String> headers = new HashMap<>();
+        headers.put("Cache-Control", "no-cache");
+        return new WebResourceResponse(mime, isText(mime) ? "utf-8" : null, 200, "OK", headers,
+                new ByteArrayInputStream(body));
+    }
+
+    /**
+     * Start the backstop server on a background thread, on the page's port: it answers the
+     * requests the WebView would not hand to shouldInterceptRequest(). Each connection is handled
+     * by the pool. Throws if the port is taken (the app then works without it).
+     */
+    private void startServer() throws IOException {
+        server = new ServerSocket(port(), 20, InetAddress.getByName(HOST));
         final ServerSocket ss = server;
-        Thread t = new Thread(new Runnable() {
-            @Override
-            public void run() {
-                while (!ss.isClosed()) {
-                    try {
-                        final Socket client = ss.accept();
-                        pool.execute(new Runnable() {
-                            @Override
-                            public void run() {
-                                handle(client);
-                            }
-                        });
-                    } catch (Exception e) {
-                        break;
-                    }
+        Thread t = new Thread(() -> {
+            while (!ss.isClosed()) {
+                try {
+                    final Socket client = ss.accept();
+                    pool.execute(() -> handle(client));
+                } catch (Exception e) {
+                    break;
                 }
             }
         }, "assets-server");
         t.setDaemon(true);
         t.start();
-        return ss.getLocalPort();
     }
 
     /**
@@ -340,11 +388,9 @@ public class MainActivity extends Activity {
                 return;
             }
             if (target.isEmpty() || target.equals("/")) target = "/index.html";
-            // .gz files are stored as ".gz.bin": otherwise the Android build tools strip the .gz
-            // extension from assets and unpack the file (used by the French OCR model).
-            // A path containing ".." is refused, so only files under www/ can be read.
-            String assetName = "www" + target + (target.endsWith(".gz") ? ".bin" : "");
-            byte[] body = target.contains("..") ? null : readAsset(assetName);
+            // a path containing ".." is refused (assetName()), so only files under www/ can be read
+            String name = assetName(target);
+            byte[] body = name == null ? null : readAsset(name);
             if (body == null) {
                 respond(out, 404, "Not Found", "text/plain", new byte[0], head);
             } else {
@@ -363,20 +409,25 @@ public class MainActivity extends Activity {
      * Content of a file of the APK assets, or null if it does not exist.
      */
     private byte[] readAsset(String name) {
-        try {
-            InputStream in = getAssets().open(name);
-            try {
-                ByteArrayOutputStream out = new ByteArrayOutputStream();
-                byte[] buf = new byte[16384];
-                int n;
-                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
-                return out.toByteArray();
-            } finally {
-                in.close();
-            }
+        try (InputStream in = getAssets().open(name)) {
+            return readAll(in);
         } catch (IOException e) {
             return null;
         }
+    }
+
+    /** Everything an input stream gives, until its end. */
+    private static byte[] readAll(InputStream in) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buf = new byte[16384];
+        int n;
+        while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+        return out.toByteArray();
+    }
+
+    /** Text content types get a charset. */
+    private static boolean isText(String mime) {
+        return mime.startsWith("text/") || mime.equals("application/json");
     }
 
     /**
@@ -384,9 +435,8 @@ public class MainActivity extends Activity {
      */
     private static void respond(OutputStream out, int code, String reason, String mime, byte[] body,
                                 boolean head) throws IOException {
-        boolean text = mime.startsWith("text/") || mime.equals("application/json");
         String hdr = "HTTP/1.1 " + code + " " + reason + "\r\n"
-                + "Content-Type: " + mime + (text ? "; charset=utf-8" : "") + "\r\n"
+                + "Content-Type: " + mime + (isText(mime) ? "; charset=utf-8" : "") + "\r\n"
                 + "Content-Length: " + body.length + "\r\n"
                 + "Cache-Control: no-cache\r\n"
                 + "Connection: close\r\n\r\n";
@@ -424,9 +474,11 @@ public class MainActivity extends Activity {
 
     /**
      * Ask the user for a picture: a chooser offering the gallery and, when possible, the camera.
-     * With the camera, the photo is written to a new entry of the phone's pictures (cameraUri).
+     * With the camera, the photo is written to a new entry of the phone's pictures, in
+     * Pictures/Konso (cameraUri); it is deleted once the page has read it (deleteLastPhoto()).
      */
     private boolean launchImageChooser() {
+        deleteLastPhoto();
         Intent pick = new Intent(Intent.ACTION_GET_CONTENT);
         pick.addCategory(Intent.CATEGORY_OPENABLE);
         pick.setType("image/*");
@@ -437,6 +489,7 @@ public class MainActivity extends Activity {
             ContentValues v = new ContentValues();
             v.put(MediaStore.Images.Media.DISPLAY_NAME, "ticket_" + System.currentTimeMillis() + ".jpg");
             v.put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg");
+            v.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/Konso");
             cameraUri = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, v);
             if (cameraUri != null) {
                 Intent cam = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
@@ -458,6 +511,30 @@ public class MainActivity extends Activity {
             }
             deleteCameraEntry();
             return false;
+        }
+    }
+
+    /**
+     * Delete the photo taken for the last receipt scan (the app created it, so it may delete it).
+     * The receipt's values are in the form by then: the photo would only fill the phone's gallery.
+     */
+    private void deleteLastPhoto() {
+        String last = prefs.getString(PREF_PHOTO, null);
+        if (last == null) return;
+        try {
+            getContentResolver().delete(Uri.parse(last), null, null);
+        } catch (Exception ignored) {
+            // already deleted by the user, or the app was reinstalled meanwhile: nothing to do
+        }
+        prefs.edit().remove(PREF_PHOTO).apply();
+    }
+
+    /** Open a link in the phone's browser (the OpenStreetMap credits of the map). */
+    private void openOutside(Uri u) {
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, u));
+        } catch (ActivityNotFoundException e) {
+            // no browser: nothing to open
         }
     }
 
@@ -488,6 +565,9 @@ public class MainActivity extends Activity {
                     deleteCameraEntry(); // picture chosen in the gallery: the camera entry is not needed
                 } else if (cameraUri != null) {
                     result = new Uri[]{cameraUri};
+                    // the photo is only needed for the scan: deleted once read (Bridge.photoDone())
+                    // or at the next photo or start
+                    prefs.edit().putString(PREF_PHOTO, cameraUri.toString()).apply();
                     cameraUri = null;
                 }
             }
@@ -513,12 +593,7 @@ public class MainActivity extends Activity {
             }
             // Tell the page (app.js: window.onFolderPicked) which folder is now used ('' if none).
             final String name = JSONObject.quote(folderDisplayName());
-            web.post(new Runnable() {
-                @Override
-                public void run() {
-                    web.evaluateJavascript("window.onFolderPicked && window.onFolderPicked(" + name + ")", null);
-                }
-            });
+            web.post(() -> web.evaluateJavascript("window.onFolderPicked && window.onFolderPicked(" + name + ")", null));
         }
     }
 
@@ -741,18 +816,21 @@ public class MainActivity extends Activity {
                         "application/json", saveFileName());
             }
             if (file == null) return "cannot create file";
-            OutputStream os = getContentResolver().openOutputStream(file, "wt");
-            if (os == null) return "cannot open file";
-            try {
+            try (OutputStream os = getContentResolver().openOutputStream(file, "wt")) {
+                if (os == null) return "cannot open file";
                 os.write(text.getBytes(StandardCharsets.UTF_8));
                 os.flush();
-            } finally {
-                os.close();
             }
             return "ok";
         } catch (Exception e) {
             return e.getClass().getSimpleName() + (e.getMessage() == null ? "" : ": " + e.getMessage());
         }
+    }
+
+    /** Tell the page that the write asked by Bridge.writeFileAsync() is over (r = "ok" or why not). */
+    private void fileWritten(String r) {
+        final String js = "window.onFileWritten && window.onFileWritten(" + JSONObject.quote(r) + ")";
+        web.post(() -> web.evaluateJavascript(js, null));
     }
 
     /**
@@ -764,16 +842,8 @@ public class MainActivity extends Activity {
         try {
             Uri file = findJsonFile(tree);
             if (file == null) return "";
-            InputStream in = getContentResolver().openInputStream(file);
-            if (in == null) return "";
-            try {
-                ByteArrayOutputStream out = new ByteArrayOutputStream();
-                byte[] buf = new byte[8192];
-                int n;
-                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
-                return new String(out.toByteArray(), StandardCharsets.UTF_8);
-            } finally {
-                in.close();
+            try (InputStream in = getContentResolver().openInputStream(file)) {
+                return in == null ? "" : new String(readAll(in), StandardCharsets.UTF_8);
             }
         } catch (Exception e) {
             return "";
@@ -782,8 +852,9 @@ public class MainActivity extends Activity {
 
     /**
      * Methods the page can call (app.js, NA): window.Android.folderName(), pickFolder(),
-     * writeFile(text), fileName(), readFile(), setOnline(on), setBars(top, bottom, dark), insets(),
-     * openMap(lat, lon, label), locationOn() and openLocationSettings().
+     * writeFile(text), writeFileAsync(text), fileName(), readFile(), setOnline(on),
+     * setBars(top, bottom, dark), insets(), openMap(lat, lon, label), locationOn(),
+     * openLocationSettings() and photoDone().
      */
     public class Bridge {
         /**
@@ -800,14 +871,11 @@ public class MainActivity extends Activity {
         /** Open the phone's location settings, so the user can turn the location on. */
         @JavascriptInterface
         public void openLocationSettings() {
-            runOnUiThread(new Runnable() {
-                @Override
-                public void run() {
-                    try {
-                        startActivity(new Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS));
-                    } catch (ActivityNotFoundException e) {
-                        // no such settings screen on this phone
-                    }
+            runOnUiThread(() -> {
+                try {
+                    startActivity(new Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS));
+                } catch (ActivityNotFoundException e) {
+                    // no such settings screen on this phone
                 }
             });
         }
@@ -818,17 +886,20 @@ public class MainActivity extends Activity {
          */
         @JavascriptInterface
         public void openMap(final double lat, final double lon, final String label) {
-            runOnUiThread(new Runnable() {
-                @Override
-                public void run() {
-                    String q = lat + "," + lon + "(" + Uri.encode(label == null ? "" : label) + ")";
-                    try {
-                        startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("geo:" + lat + "," + lon + "?q=" + q)));
-                    } catch (ActivityNotFoundException e) {
-                        // no map app: nothing to open
-                    }
+            runOnUiThread(() -> {
+                String q = lat + "," + lon + "(" + Uri.encode(label == null ? "" : label) + ")";
+                try {
+                    startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("geo:" + lat + "," + lon + "?q=" + q)));
+                } catch (ActivityNotFoundException e) {
+                    // no map app: nothing to open
                 }
             });
+        }
+
+        /** The page has read the receipt photo (scan finished): the photo taken for it is deleted. */
+        @JavascriptInterface
+        public void photoDone() {
+            deleteLastPhoto();
         }
 
         @JavascriptInterface
@@ -838,26 +909,37 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public void pickFolder() {
-            runOnUiThread(new Runnable() {
-                @Override
-                public void run() {
-                    Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
-                    i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
-                            | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-                            | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
-                            | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION);
-                    try {
-                        startActivityForResult(i, REQ_FOLDER);
-                    } catch (Exception e) {
-                        web.evaluateJavascript("window.onFolderPicked && window.onFolderPicked('')", null);
-                    }
+            runOnUiThread(() -> {
+                Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+                i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                        | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+                        | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION);
+                try {
+                    startActivityForResult(i, REQ_FOLDER);
+                } catch (Exception e) {
+                    web.evaluateJavascript("window.onFolderPicked && window.onFolderPicked('')", null);
                 }
             });
         }
 
+        /** Write the backup file now and return "ok" or the reason of the failure. */
         @JavascriptInterface
         public String writeFile(String text) {
             return writeJson(text == null ? "" : text);
+        }
+
+        /**
+         * Write the backup file on the writer thread, so a slow folder (Google Drive…) never
+         * freezes the page; then call window.onFileWritten("ok" or the reason of the failure).
+         */
+        @JavascriptInterface
+        public void writeFileAsync(final String text) {
+            try {
+                writer.execute(() -> fileWritten(writeJson(text == null ? "" : text)));
+            } catch (RejectedExecutionException e) {
+                fileWritten("app closing"); // the activity is being destroyed
+            }
         }
 
         @JavascriptInterface
@@ -894,12 +976,7 @@ public class MainActivity extends Activity {
         public void setBars(final String top, final String bottom, final boolean dark) {
             if (top == null || bottom == null) return;
             prefs.edit().putString(PREF_BARS, top + "," + bottom + "," + (dark ? "1" : "0")).apply();
-            runOnUiThread(new Runnable() {
-                @Override
-                public void run() {
-                    applyBars(top, bottom, dark);
-                }
-            });
+            runOnUiThread(() -> applyBars(top, bottom, dark));
         }
     }
 }
