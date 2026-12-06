@@ -208,9 +208,13 @@ svg.i {
   display: flex;
   justify-content: center;
 }
-/* what the user sees: the name and the arrow, side by side */
+/* the name and the arrow, side by side, in a button that opens the wheel of the cars */
 .carsel .cur {
   display: flex;
+  max-width: 100%;
+  border: 0;
+  background: none;
+  cursor: pointer;
   align-items: center;
   gap: 2px;
   min-width: 0;
@@ -227,26 +231,17 @@ svg.i {
 .carsel .cur svg {
   color: var(--on-surf-v);
 }
-/* the native menu, invisible, over the whole area */
-.carsel select {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  opacity: 0;
-  border: 0;
-  font-size: 16px;
-  cursor: pointer;
+/* keyboard focus only (a tap leaves the button focused, without outline) */
+.carsel .cur:focus {
+  outline: none;
 }
-/* keyboard focus only (a tap leaves the menu focused, without outline) */
-.carsel:has(select:focus-visible) .cur {
+.carsel .cur:focus-visible {
   outline: 2px solid var(--primary);
 }
 /* My garage is about all the cars: the tab's name replaces the car selector (body[data-tab] is set by
    showTab() in app.js) */
 .carsel .tabname,
-body[data-tab='garage'] .carsel .cur,
-body[data-tab='garage'] .carsel select {
+body[data-tab='garage'] .carsel .cur {
   display: none;
 }
 body[data-tab='garage'] .carsel .tabname {
@@ -317,7 +312,6 @@ h2.sec {
   position: relative;
 }
 .f input,
-.f select,
 .f .fieldbtn {
   width: 100%;
   height: 54px;
@@ -332,7 +326,6 @@ h2.sec {
   -webkit-appearance: none;
 }
 .f input:focus,
-.f select:focus,
 .f .fieldbtn:focus-visible {
   border: 2px solid var(--primary);
   padding: 0 13px;
@@ -362,30 +355,25 @@ h2.sec {
   font-size: 12px;
   line-height: 18px;
 }
-.f input:focus + label,
-.f select:focus + label {
+.f input:focus + label {
   color: var(--primary);
 }
 .f.todo input,
-.f.todo select,
 .f.todo .fieldbtn {
   border: 2px solid var(--ok);
   padding: 0 13px;
 }
 .f.todo label,
-.f.todo input:focus + label,
-.f.todo select:focus + label {
+.f.todo input:focus + label {
   color: var(--ok);
 }
 .f.need input,
-.f.need select,
 .f.need .fieldbtn {
   border: 2px solid var(--error);
   padding: 0 13px;
 }
 .f.need label,
-.f.need input:focus + label,
-.f.need select:focus + label {
+.f.need input:focus + label {
   color: var(--error);
 }
 .f .fieldbtn {
@@ -1009,6 +997,10 @@ textarea {
   margin-top: 12px;
   line-height: 1.5;
 }
+/* the "no fill-up yet" line of the four figures takes the whole width of their grid */
+.empty.wide {
+  grid-column: 1 / -1;
+}
 
 /* Stats tab: figures, totals, charts and their information bubble (.tip) */
 .stats {
@@ -1020,6 +1012,9 @@ textarea {
   display: block;
   font: 500 26px/1.2 var(--font);
   color: var(--primary);
+}
+.stat small {
+  font-size: 14px;
 }
 .stat span {
   font-size: 13px;
@@ -1034,6 +1029,21 @@ textarea {
   border-top: 1px solid var(--outline-v);
   margin-top: 6px;
   padding-top: 12px;
+  font-weight: 500;
+}
+/* Stats > purchases by category: one line per category (name, amount), then its bar */
+.note.cats {
+  margin: 0 0 8px;
+}
+.catrow {
+  margin-bottom: 12px;
+}
+.catname {
+  display: flex;
+  justify-content: space-between;
+  font-size: 14px;
+}
+.catname b {
   font-weight: 500;
 }
 .bar {
@@ -1093,6 +1103,50 @@ textarea {
 .chart .grid {
   stroke: var(--outline-v);
   stroke-width: 1;
+}
+/* the marks of the charts (drawn by app.js): s1 = blue (fuel, the user's fill-ups), s2 = orange
+   (purchases); the stations' lines get their colour from app.js */
+.chart .line {
+  fill: none;
+  stroke-width: 2;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+.chart .line.s1 {
+  stroke: var(--s1);
+}
+.chart .dot {
+  stroke: var(--surf);
+  stroke-width: 2;
+}
+.chart .dot.small {
+  stroke-width: 1.5;
+}
+.chart .dot.s1,
+.chart rect.s1 {
+  fill: var(--s1);
+}
+.chart rect.s2 {
+  fill: var(--s2);
+}
+/* dashed line of the average, and the line that follows the finger */
+.chart .avg {
+  stroke: var(--on-surf-v);
+  stroke-width: 1.5;
+  stroke-dasharray: 5 4;
+}
+.chart .cursor {
+  stroke: var(--on-surf-v);
+  stroke-width: 1;
+}
+/* the last value of the consumption chart, and the total above each month's bar */
+.chart text.last {
+  fill: var(--on-surf);
+  font-weight: 700;
+}
+.chart text.sum {
+  fill: var(--on-surf);
+  font-weight: 600;
 }
 .tip {
   position: absolute;

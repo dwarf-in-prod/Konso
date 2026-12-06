@@ -1,7 +1,7 @@
 // Builds the web version of Konso (installable PWA) into a folder, ready to publish as is.
 //   node tools/build-web.js <out-dir>                 the real site
 //   node tools/build-web.js <out-dir> --test <branch> a test build ("Konso Test"), published in /test/<branch>/
-// Used by the "Publier la version web" workflow (.github/workflows/web.yml); no dependencies.
+// Used by the "Publish the web version" workflow (.github/workflows/web.yml); no dependencies.
 //
 // The site is the app of the APK, app/src/main/assets/www, unchanged, plus what only the web needs,
 // from web/ (so none of it ends up in the APK):

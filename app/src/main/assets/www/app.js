@@ -11,6 +11,8 @@
  * - app.js:     this file, all the behaviour.
  * - i18n.js:    every text shown, in 10 languages. The code never contains visible text: tx(key).
  * - parse.js:   reads the values (litres, price, amount...) out of the OCR text of a receipt.
+ * - model.js:   the data format and the pure functions on it (cleaning, dates, service reminder),
+ *               tested in Node (test/).
  *
  * How it works
  * - All the user's data is one object, S (see "Data model and storage"). After every change, the
@@ -55,6 +57,69 @@ const tx = (k, v) => {
 // Format a number in the current language with d decimals ("–" if it is not a number).
 const fmt = (n, d = 2) =>
   isFinite(n) ? n.toLocaleString(LOC, { minimumFractionDigits: d, maximumFractionDigits: d }) : '–';
+// The data model (model.js): data format, cleaning, dates, service reminder.
+const {
+  FUELV,
+  CATV,
+  SVC_CAT,
+  today,
+  isoDay,
+  daysAgo,
+  byDate,
+  emptyData,
+  validData,
+  svcEvery,
+  norm,
+  svcStatus,
+} = KonsoModel;
+// Preferences of the device in localStorage (language, units, theme…). The browser may refuse
+// localStorage (private window): reading then gives null and saving does nothing.
+function pref(k) {
+  try {
+    return localStorage.getItem(k);
+  } catch (e) {
+    return null;
+  }
+}
+// Save a preference; returns false when the browser refused it.
+function setPref(k, v) {
+  try {
+    localStorage.setItem(k, v);
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+// A preference saved as JSON: its value, or def when it is missing or unreadable.
+function prefJson(k, def) {
+  try {
+    const v = JSON.parse(localStorage.getItem(k));
+    return v == null ? def : v;
+  } catch (e) {
+    return def;
+  }
+}
+// Load a script of the app once (the map library, the OCR engine), only when it is first needed,
+// so the app starts faster. Resolves when the script has run; a failed load can be tried again.
+const scriptsLoaded = {};
+function loadScript(src) {
+  if (!scriptsLoaded[src]) {
+    scriptsLoaded[src] = new Promise((ok, ko) => {
+      const s = document.createElement('script');
+      s.src = src;
+      s.onload = ok;
+      s.onerror = () => {
+        delete scriptsLoaded[src];
+        s.remove();
+        ko(new Error(src));
+      };
+      document.head.appendChild(s);
+    });
+  }
+  return scriptsLoaded[src];
+}
+// The grey "nothing to show" line of a list or a chart, with the text of key k.
+const emptyHtml = k => '<div class="empty">' + esc(tx(k)) + '</div>';
 
 // ================================================================================================
 // Units and currency
@@ -190,11 +255,7 @@ window.onInsets = syncInsets;
 function setTheme(t, store) {
   THEME = THEMES.includes(t) ? t : 'auto';
   applyTheme(THEME);
-  if (store) {
-    try {
-      localStorage.setItem(TK, THEME);
-    } catch (e) {}
-  }
+  if (store) setPref(TK, THEME);
   $('themeBtn').textContent = tx('theme_' + THEME);
 }
 
@@ -202,12 +263,7 @@ function setTheme(t, store) {
 // Dates and HTML escaping
 // ================================================================================================
 
-// Today as YYYY-MM-DD in local time (toISOString would give the UTC date, i.e. yesterday just after midnight).
-const today = () => {
-  const d = new Date(),
-    p = n => String(n).padStart(2, '0');
-  return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate());
-};
+// today(), isoDay() and daysAgo() (dates as YYYY-MM-DD, local time) come from model.js.
 // Show a YYYY-MM-DD date in the language format (full year). Noon avoids time zone surprises.
 const fdate = s => {
   try {
@@ -236,27 +292,8 @@ const esc = s =>
 // Values saved in the data file
 // ================================================================================================
 
-// Fuel types and purchase categories, as written in the data file. They are French words because
-// the first versions were French-only; they never change with the language. fuelLabel() and catLabel()
-// translate them for display. Never rename them: existing files would lose their meaning.
-// In i18n.js, "catN" is the label of CATV[N]: new categories must be added at the end.
-const FUELV = ['SP95-E10', 'SP95', 'SP98', 'E85', 'GPL', 'Gazole'];
-const CATV = [
-  'Huile moteur',
-  'Huile boîte / pont',
-  'Filtres',
-  'Freinage',
-  'Suspension / train roulant',
-  'Pneus',
-  'Liquides',
-  'Électricité / éclairage',
-  'Pièces moteur',
-  'Carrosserie',
-  'Outillage',
-  'Autre',
-  'Entretien / révision',
-];
-// Translated label of a fuel type or a category.
+// FUELV (fuel types) and CATV (purchase categories) are in model.js: French words, as written in
+// the data file, never translated there. fuelLabel() and catLabel() translate them for display.
 const fuelLabel = v => ('fuel_' + v in DICT.fr ? tx('fuel_' + v) : v);
 const catLabel = c => {
   const i = CATV.indexOf(c);
@@ -267,152 +304,10 @@ const catLabel = c => {
 // Data model and storage
 // ================================================================================================
 
-// The user's data. Format (also the format of konso.json, version 2):
-//   cars: [{id, name, fuel, svcKm, svcDone, price, buyKm, ins, insPer}]
-//         fuel = usual fuel type, svcKm = service interval in km,
-//         svcDone = date of the last service confirmed from the banner,
-//         optional "advanced options" of the garage (0 = not given): price = purchase price,
-//         buyKm = odometer at purchase in km, ins = insurance price, paid per insPer ('y' year, 'm' month)
-//   cur:  id of the selected car
-//   fuel: fill-ups  [{id, car, d: date, k: km since the previous fill-up, l: litres, e: amount, c: fuel type, s: station}]
-//   buys: purchases [{id, car, d: date, e: amount, c: category, n: description, k: odometer in km, s: shop}]
-//   plan: the car the user wants to buy (My garage, "Buying a new car"), see planDefault()
-//   stations: followed stations (Stations tab) [{id: number of the official feed, adr, ville, cp,
-//             h: {fuel name of the feed (e10, gazole...): [[date "YYYY-MM-DDTHH:MM", price per litre]]}}]
-// Lists are kept sorted from the most recent date. LS is the localStorage key of the copy.
-// The car the user wants to buy, empty. price, ins (paid per insPer), cons in L/100 km, fuel = price
-// of a litre, withBuys = count the purchases of the current car, resale = resale price of the
-// current car (typed by the user, 0 = none). km (per year, in km) is null while the user keeps the
-// value suggested by the app (from the fill-ups).
-const planDefault = () => ({
-  price: 0,
-  ins: 0,
-  insPer: 'y',
-  cons: 0,
-  fuel: 0,
-  withBuys: false,
-  km: null,
-  resale: 0,
-});
-let S = {
-    cars: [{ id: 'c1', name: '', fuel: 'SP95-E10' }],
-    cur: 'c1',
-    fuel: [],
-    buys: [],
-    plan: planDefault(),
-    stations: [],
-  },
+// The user's data (format described in model.js). LS is the localStorage key of its copy.
+let S = emptyData(),
   LS = KP + 'data';
 const carName = c => c.name || tx('car_default'); // the default car has no name: translated label
-// Clean data coming from a file, an import or localStorage: types checked, texts cut to a maximum
-// length, unusable lines dropped, unique ids. Accepts the old format (without cars) and attaches every
-// line to an existing car.
-function norm(d) {
-  const num = v => {
-    v = +v;
-    return isFinite(v) ? v : 0;
-  };
-  const str = (v, n) => String(v == null ? '' : v).slice(0, n);
-  const day = v => (/^\d{4}-\d{2}-\d{2}$/.test(v) ? v : today());
-  const arr = v => (Array.isArray(v) ? v : []).filter(x => x && typeof x === 'object');
-  const seen = new Set();
-  let auto = Date.now();
-  const uid = v => {
-    let id = num(v);
-    while (!(id > 0) || seen.has(id)) id = ++auto;
-    seen.add(id);
-    return id;
-  };
-  let cars = arr(d.cars)
-    .map(c => ({
-      id: str(c.id, 40),
-      name: str(c.name, 40).trim(),
-      fuel: str(c.fuel, 20),
-      svcKm: svcEvery(c),
-      svcDone: /^\d{4}-\d{2}-\d{2}$/.test(c.svcDone) ? c.svcDone : '',
-      price: Math.max(0, num(c.price)),
-      buyKm: Math.max(0, num(c.buyKm)),
-      ins: Math.max(0, num(c.ins)),
-      insPer: c.insPer === 'm' ? 'm' : 'y',
-    }))
-    .filter(c => c.id);
-  cars = cars.filter((c, i) => cars.findIndex(x => x.id === c.id) === i);
-  if (!cars.length) cars = [{ id: 'c1', name: '', fuel: 'SP95-E10' }];
-  const ids = new Set(cars.map(c => c.id)),
-    car = v => (ids.has(v) ? v : cars[0].id);
-  const byDate = (a, b) => b.d.localeCompare(a.d) || b.id - a.id;
-  const fuel = arr(d.fuel)
-    .map(x => ({
-      id: uid(x.id),
-      car: car(x.car),
-      d: day(x.d),
-      k: num(x.k),
-      l: num(x.l),
-      e: num(x.e),
-      c: str(x.c, 40),
-      s: str(x.s, 80),
-    }))
-    .filter(x => x.k > 0 && x.l > 0 && x.e > 0)
-    .sort(byDate);
-  const buys = arr(d.buys)
-    .map(x => ({
-      id: uid(x.id),
-      car: car(x.car),
-      d: day(x.d),
-      e: num(x.e),
-      c: str(x.c, 60),
-      n: str(x.n, 120),
-      k: Math.max(0, num(x.k)),
-      s: str(x.s, 80),
-    }))
-    .filter(x => x.e > 0)
-    .sort(byDate);
-  return { cars, cur: car(d.cur), fuel, buys, plan: normPlan(d.plan), stations: normStations(d.stations) };
-}
-// Clean the followed stations: a positive number id (once), texts cut to a maximum length, the
-// position if valid (lat, lon), and for each fuel the valid [date, price] pairs, oldest first, at
-// most 400.
-function normStations(list) {
-  const seen = new Set();
-  return (Array.isArray(list) ? list : [])
-    .filter(x => x && typeof x === 'object' && +x.id > 0 && !seen.has(+x.id) && seen.add(+x.id))
-    .map(x => {
-      const h = {};
-      for (const f of ['e10', 'sp95', 'sp98', 'e85', 'gplc', 'gazole']) {
-        const pts = (Array.isArray(x.h && x.h[f]) ? x.h[f] : [])
-          .filter(p => Array.isArray(p) && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(p[0]) && +p[1] > 0)
-          .map(p => [p[0], +p[1]])
-          .sort((a, b) => a[0].localeCompare(b[0]))
-          .slice(-400);
-        if (pts.length) h[f] = pts;
-      }
-      const t = (v, n) => String(v == null ? '' : v).slice(0, n);
-      const st = { id: +x.id, adr: t(x.adr, 120), ville: t(x.ville, 80), cp: t(x.cp, 5), h };
-      // position (stations map), kept when it is a valid latitude / longitude
-      if (typeof x.lat === 'number' && typeof x.lon === 'number' && Math.abs(x.lat) <= 90 && Math.abs(x.lon) <= 180) {
-        st.lat = +x.lat;
-        st.lon = +x.lon;
-      }
-      return st;
-    });
-}
-// Clean the "Buying a new car" data (planDefault() if missing): numbers >= 0, km null when not
-// typed by the user.
-function normPlan(p) {
-  p = p && typeof p === 'object' ? p : {};
-  const pos = v => (isFinite(+v) && +v > 0 ? +v : 0),
-    opt = v => (v === null || v === undefined || v === '' || !isFinite(+v) || +v < 0 ? null : +v);
-  return {
-    price: pos(p.price),
-    ins: pos(p.ins),
-    insPer: p.insPer === 'm' ? 'm' : 'y',
-    cons: pos(p.cons),
-    fuel: pos(p.fuel),
-    withBuys: p.withBuys === true,
-    km: opt(p.km),
-    resale: pos(p.resale),
-  };
-}
 // The selected car, and its fill-ups (FU) and purchases (BU), most recent first.
 const curCar = () => S.cars.find(c => c.id === S.cur) || S.cars[0];
 const FU = () => S.fuel.filter(f => f.car === S.cur);
@@ -440,58 +335,67 @@ function status(m) {
   e.classList.toggle('show', !!m);
   if (m) stT = setTimeout(() => e.classList.remove('show'), 4500);
 }
-// Does d look like Konso data? (norm() then cleans it.)
-function validData(d) {
-  return d && Array.isArray(d.fuel) && Array.isArray(d.buys);
-}
-// Content of konso.json.
+// Content of konso.json. Written without indentation: the price history of the followed stations
+// makes the file big, and it is written again after every change.
 function payload() {
-  return JSON.stringify(
-    {
-      app: 'konso',
-      version: 2,
-      saved: new Date().toISOString(),
-      cars: S.cars,
-      cur: S.cur,
-      fuel: S.fuel,
-      buys: S.buys,
-      plan: S.plan,
-      stations: S.stations,
-    },
-    null,
-    2,
-  );
+  return JSON.stringify({
+    app: 'konso',
+    version: 2,
+    saved: new Date().toISOString(),
+    cars: S.cars,
+    cur: S.cur,
+    fuel: S.fuel,
+    buys: S.buys,
+    plan: S.plan,
+    stations: S.stations,
+  });
 }
 // Copy of the data in localStorage (kept by the WebView between launches).
 function cacheSave() {
-  try {
-    localStorage.setItem(LS, JSON.stringify(S));
-  } catch (e) {}
+  setPref(LS, JSON.stringify(S));
 }
 function cacheLoad() {
-  try {
-    const v = JSON.parse(localStorage.getItem(LS));
-    if (validData(v)) return v;
-  } catch (e) {}
-  return null;
+  const v = prefJson(LS, null);
+  return validData(v) ? v : null;
 }
-// Save after a change: localStorage right away, the file 300 ms later
-// (several changes in a row are written once).
-let wt = null;
+// Save after a change: localStorage right away, the file 300 ms later (several changes in a row
+// are written once). Until the file is written, the key UNSAVED says that the localStorage copy is
+// newer than the file: if the app is closed before (or the write fails), the next start keeps the
+// copy and writes the file again, instead of loading the older file over it (init()).
+const UNSAVED = KP + 'unsaved';
+let wt = null, // timer of the pending file write
+  changes = 0; // number of changes so far, to know if a finished write holds the latest one
 function persist() {
-  cacheSave();
-  clearTimeout(wt);
-  wt = setTimeout(writeOut, 300);
+  later(300, false);
 }
 // Save without the "Saved" message (only errors are shown): for fields saved while the user
 // types, like the ones of "Buying a new car".
 function persistQuiet() {
+  later(800, true);
+}
+// The two above: copy now, file in ms milliseconds.
+function later(ms, quiet) {
   cacheSave();
+  changes++;
+  if (NA && folder) setPref(UNSAVED, '1');
   clearTimeout(wt);
-  wt = setTimeout(() => writeOut(true), 800);
+  wt = setTimeout(() => writeOut(quiet), ms);
+}
+// After a change of the data: save it and redraw every screen.
+function commit() {
+  persist();
+  render();
 }
 // Write konso.json in the chosen folder, through the Android bridge. quiet = no message on success.
+// The Android side writes on a background thread (writeFileAsync) and calls onFileWritten() with
+// "ok" or the reason of the failure, so a slow folder (Google Drive…) never freezes the app. Only
+// one write at a time: a write asked meanwhile waits for the current one, then writes the latest data.
+let writing = false,
+  writeAgain = null, // {quiet} of a write asked while another one was running
+  onWritten = null;
 function writeOut(quiet) {
+  clearTimeout(wt);
+  wt = null;
   if (!NA) {
     if (!quiet) status(tx('st_local'));
     return;
@@ -500,88 +404,75 @@ function writeOut(quiet) {
     if (!quiet) status(tx('st_nofolder'));
     return;
   }
-  try {
-    const r = String(NA.writeFile(payload()));
-    if (r !== 'ok' || !quiet) status(r === 'ok' ? tx('st_saved', { f: folder }) : tx('st_wfail', { e: r }));
-  } catch (e) {
-    status(tx('st_wfail', { e: '' }));
+  if (writing) {
+    writeAgain = { quiet: !!quiet && (!writeAgain || writeAgain.quiet) };
+    return;
   }
-  renderSave();
+  const n = changes;
+  writing = true;
+  const done = r => {
+    writing = false;
+    r = String(r == null ? '' : r);
+    if (r === 'ok' && n === changes) setPref(UNSAVED, '');
+    if (r !== 'ok' || !quiet) status(r === 'ok' ? tx('st_saved', { f: folder }) : tx('st_wfail', { e: r }));
+    renderSave();
+    if (writeAgain) {
+      const q = writeAgain.quiet;
+      writeAgain = null;
+      writeOut(q);
+    }
+  };
+  try {
+    if (typeof NA.writeFileAsync === 'function') {
+      onWritten = done;
+      NA.writeFileAsync(payload());
+    } else done(NA.writeFile(payload()));
+  } catch (e) {
+    onWritten = null;
+    done('');
+  }
 }
-// Read konso.json from the chosen folder (null if there is none or it is not Konso data).
+// Called by MainActivity when the file write asked by writeOut() is over.
+window.onFileWritten = function (r) {
+  const f = onWritten;
+  onWritten = null;
+  if (f) f(r);
+};
+// The app goes to the background (another app, screen off): write the pending change now, as
+// Android may close the app at any time afterwards.
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden' && wt) writeOut(true);
+});
+// Read konso.json from the chosen folder: null if there is none. Throws if it cannot be read or
+// is not Konso data, so that the callers never write over a file they did not understand.
 function readFileData() {
   if (!NA || !folder) return null;
   const t = String(NA.readFile() || '');
   if (!t) return null;
   const d = JSON.parse(t);
-  return validData(d) ? d : null;
+  if (!validData(d)) throw new Error('not Konso data');
+  return d;
 }
 
 // ================================================================================================
 // Service reminder: what is due
 // A service is advised every year or every N km (N chosen per car), whichever comes first. The
-// distance is the sum of the fill-up distances since the last service. What the user sees (banner,
-// dialogs) is in "Service reminder: banner and dialogs" further down.
+// distance is the sum of the fill-up distances since the last service (svcStatus() in model.js).
+// What the user sees (banner, dialogs) is in "Service reminder: banner and dialogs" further down.
 // ================================================================================================
 
-// A purchase in this category counts as a service (resets the service reminder).
-// CATSHOW is the order shown in the category wheel.
-const SVC_CAT = 'Entretien / révision';
-const CATSHOW = [...CATV.filter(c => c !== 'Autre' && c !== SVC_CAT), SVC_CAT, 'Autre']; // order shown in the wheel
+// CATSHOW is the order of the categories shown in the category wheel (the service near the end).
+const CATSHOW = [...CATV.filter(c => c !== 'Autre' && c !== SVC_CAT), SVC_CAT, 'Autre'];
 // Choices of the service interval wheel: 100 to 1,000 by 100, then by 1,000 up to 10,000, by 5,000 up to 30,000, by 10,000 up to 100,000.
 const SVC_KM = [];
 for (let v = 100; v <= 100000; v += v < 1000 ? 100 : v < 10000 ? 1000 : v < 30000 ? 5000 : 10000)
   SVC_KM.push(v);
-// Service interval of a car, in km (stored in km like every distance; 10,000 km by default).
-// The wheel shows the same round values in the chosen unit.
-const svcEvery = c => {
-  const v = +c.svcKm;
-  return v >= 100 && v <= 170000 ? v : 10000;
-};
 // A distance stored in km, shown in the chosen unit, e.g. "6,214 mi".
 const kmTxt = n => fmt(dist(n), 0) + ' ' + DU();
 // Index of the value of list closest to v.
 const nearest = (list, v) => list.reduce((b, x, i) => (Math.abs(x - v) < Math.abs(list[b] - v) ? i : b), 0);
-// Same date one year later (29 February becomes 1 March).
-function addYear(d) {
-  const [y, m, j] = d.split('-').map(Number);
-  return new Date(Date.UTC(y + 1, m - 1, j)).toISOString().slice(0, 10);
-}
-// Service reminder status of car c, or null if there is nothing to compute (no fill-up, no service).
-// - ref:   date of the last service (or of the first fill-up when no service was ever recorded: start = true)
-// - km:    distance driven since ref (sum of the fill-up distances after that date)
-// - next:  ref + 1 year;  left: km remaining before the interval
-// - due:   true when the interval (overKm) or the year (overDate) is reached
-function svcInfo(c) {
-  const every = svcEvery(c),
-    svc = S.buys.find(b => b.car === c.id && b.c === SVC_CAT),
-    fills = S.fuel.filter(f => f.car === c.id);
-  // Reference: the most recent of the service confirmed from the banner and the last service purchase.
-  let ref = svc ? svc.d : '',
-    start = false,
-    km;
-  if (c.svcDone && c.svcDone > ref) ref = c.svcDone;
-  if (ref) km = fills.filter(f => f.d > ref).reduce((a, f) => a + f.k, 0);
-  else if (fills.length) {
-    start = true;
-    ref = fills[fills.length - 1].d;
-    km = fills.slice(0, -1).reduce((a, f) => a + f.k, 0);
-  } else return null;
-  const next = addYear(ref),
-    overKm = km >= every,
-    overDate = today() >= next;
-  return {
-    ref,
-    start,
-    km,
-    every,
-    next,
-    left: Math.max(0, every - km),
-    overKm,
-    overDate,
-    due: overKm || overDate,
-  };
-}
+// Service reminder status of car c (see svcStatus() in model.js), or null.
+const svcInfo = c => svcStatus(S, c);
 
 // ================================================================================================
 // Language and texts
@@ -623,11 +514,7 @@ function setLang(l, store) {
   const x = LANGS.find(a => a[0] === l) || LANGS[1];
   LANG = x[0];
   LOC = x[2];
-  if (store) {
-    try {
-      localStorage.setItem(LK, LANG);
-    } catch (e) {}
-  }
+  if (store) setPref(LK, LANG);
   applyI18n();
   applyCarDefaults();
   render();
@@ -710,6 +597,7 @@ const ICON = {
   block:
     'M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zM4 12c0-4.42 3.58-8 8-8 1.85 0 3.55.63 4.9 1.69L5.69 16.9A7.902 7.902 0 014 12zm8 8c-1.85 0-3.55-.63-4.9-1.69L18.31 7.1A7.902 7.902 0 0120 12c0 4.42-3.58 8-8 8z',
   code: 'M9.4 16.6L4.8 12l4.6-4.6L8 6l-6 6 6 6 1.4-1.4zm5.2 0l4.6-4.6-4.6-4.6L16 6l6 6-6 6-1.4-1.4z',
+  car: 'M18.92 6.01C18.72 5.42 18.16 5 17.5 5h-11c-.66 0-1.21.42-1.42 1.01L3 12v8c0 .55.45 1 1 1h1c.55 0 1-.45 1-1v-1h12v1c0 .55.45 1 1 1h1c.55 0 1-.45 1-1v-8l-2.08-5.99zM6.5 16c-.83 0-1.5-.67-1.5-1.5S5.67 13 6.5 13s1.5.67 1.5 1.5S7.33 16 6.5 16zm11 0c-.83 0-1.5-.67-1.5-1.5s.67-1.5 1.5-1.5 1.5.67 1.5 1.5-.67 1.5-1.5 1.5zM5 11l1.5-4.5h11L19 11H5z',
   share:
     'M16 5l-1.42 1.42-1.59-1.59V16h-1.98V4.83L9.42 6.42 8 5l4-4 4 4zm4 5v11c0 1.1-.9 2-2 2H6c-1.11 0-2-.9-2-2V10c0-1.11.89-2 2-2h3v2H6v11h12V10h-3V8h3c1.1 0 2 .89 2 2z',
 };
@@ -758,9 +646,73 @@ function picker(o) {
   };
 }
 
+// A field button that opens the wheel, for a value chosen in a list (fuel, category, insurance
+// period…). The chosen value is kept in the button's value attribute, so the code reads
+// $(id).value like a form field. Options:
+//   values, label(v)  the values and the text shown for one of them
+//   icon, title, color  as in picker()
+//   empty             translation key shown while the field has no value (none: never empty)
+//   fallback()        value selected in the wheel while the field is empty
+//   onChange(v)       called after the user chose a value
+// Returns set(v), which puts value v in the field (also used to redraw its text in another language).
+function wheelField(id, o) {
+  const set = v => {
+    $(id).value = v;
+    $(id).textContent = v ? o.label(v) : tx(o.empty);
+  };
+  $(id).onclick = () =>
+    picker({
+      icon: o.icon,
+      color: o.color,
+      title: o.title,
+      labels: o.values.map(o.label),
+      sel: Math.max(0, o.values.indexOf($(id).value || (o.fallback ? o.fallback() : ''))),
+      loop: false,
+      onOk: i => {
+        set(o.values[i]);
+        if (o.onChange) o.onChange(o.values[i]);
+      },
+    });
+  return set;
+}
+
 // ================================================================================================
 // First launch and Settings: language, units, currency, theme
 // ================================================================================================
+
+// The wheels of the units, the currency and the theme, the same at the first launch (with
+// "Step n", Back and Next) and in Settings: o adds or replaces options of picker() (sel, onOk…).
+const unitsWheel = o =>
+  picker({
+    icon: 'ruler',
+    title: 'units_pick',
+    labels: UNITS.map(x => UNIT_LABEL[x]),
+    loop: false,
+    sub: i => tx('u_' + UNITS[i]),
+    ...o,
+  });
+const moneyWheel = o =>
+  picker({
+    icon: 'money',
+    title: 'money_pick',
+    labels: MONEY.map(moneyLabel),
+    loop: false,
+    sub: () => tx('money_note'),
+    ...o,
+  });
+// The theme wheel shows each theme while it turns.
+const themeWheel = o =>
+  picker({
+    icon: 'theme',
+    title: 'theme_pick',
+    labels: THEMES.map(x => tx('theme_' + x)),
+    loop: false,
+    sub: () => tx('theme_sub'),
+    onPick: i => applyTheme(THEMES[i]),
+    ...o,
+  });
+// Index of the current language in LANGS (0 if unknown).
+const langIndex = () => Math.max(0, LANGS.findIndex(l => l[0] === LANG));
 
 // First launch, step 1: the language wheel (its own screen, #lang, with a single Next button).
 function showLangScreen() {
@@ -769,10 +721,7 @@ function showLangScreen() {
   const get = makeWheel(
     $('wheel-list'),
     LANGS.map(l => l[1]),
-    Math.max(
-      0,
-      LANGS.findIndex(l => l[0] === LANG),
-    ),
+    langIndex(),
     true,
     i => setLang(LANGS[i][0], false),
   );
@@ -788,18 +737,12 @@ function showLangScreen() {
 let obUnit = null,
   obMoney = null,
   obTheme = null;
+// Options shared by the three steps: their number, and Back / Next instead of Cancel / Confirm.
+const obStep = n => ({ step: 'step' + n, ok: 'next', cancel: 'back' });
 function onboardUnits() {
-  const u = obUnit || (LANG === 'en' ? 'uk' : 'km');
-  picker({
-    icon: 'ruler',
-    title: 'units_pick',
-    step: 'step2',
-    labels: UNITS.map(x => UNIT_LABEL[x]),
-    sel: UNITS.indexOf(u),
-    loop: false,
-    sub: i => tx('u_' + UNITS[i]),
-    ok: 'next',
-    cancel: 'back',
+  unitsWheel({
+    ...obStep(2),
+    sel: UNITS.indexOf(obUnit || (LANG === 'en' ? 'uk' : 'km')),
     onCancel: showLangScreen,
     onOk: i => {
       obUnit = UNITS[i];
@@ -809,17 +752,9 @@ function onboardUnits() {
   });
 }
 function onboardMoney() {
-  const m = obMoney || MONEY_BY_LANG[LANG] || 'EUR';
-  picker({
-    icon: 'money',
-    title: 'money_pick',
-    step: 'step3',
-    labels: MONEY.map(moneyLabel),
-    sel: MONEY.indexOf(m),
-    loop: false,
-    sub: () => tx('money_note'),
-    ok: 'next',
-    cancel: 'back',
+  moneyWheel({
+    ...obStep(3),
+    sel: MONEY.indexOf(obMoney || MONEY_BY_LANG[LANG] || 'EUR'),
     onCancel: onboardUnits,
     onOk: i => {
       obMoney = MONEY[i];
@@ -828,23 +763,15 @@ function onboardMoney() {
     },
   });
 }
-// First launch, step 4: the theme (Automatic / Light / Dark), Light selected at first. The app
-// shows each theme while the wheel turns; Back goes back to the currency with the saved theme.
-// Next saves the choice, then the app starts (and, in the web version, gives its install advice).
+// First launch, step 4: the theme (Automatic / Light / Dark), Light selected at first. Back goes
+// back to the currency with the saved theme. Next saves the choice, then the app starts (and, in
+// the web version, gives its install advice).
 function onboardTheme() {
   const t = obTheme || 'light';
   applyTheme(t);
-  picker({
-    icon: 'theme',
-    title: 'theme_pick',
-    step: 'step4',
-    labels: THEMES.map(x => tx('theme_' + x)),
+  themeWheel({
+    ...obStep(4),
     sel: THEMES.indexOf(t),
-    loop: false,
-    sub: () => tx('theme_sub'),
-    ok: 'next',
-    cancel: 'back',
-    onPick: i => applyTheme(THEMES[i]),
     onCancel: () => {
       applyTheme(THEME);
       onboardMoney();
@@ -870,69 +797,36 @@ function refreshAll() {
 // Change units / currency; store = remember the choice.
 function setUnit(u, store) {
   UNIT = UNITS.includes(u) ? u : 'km';
-  if (store) {
-    try {
-      localStorage.setItem(UK, UNIT);
-    } catch (e) {}
-  }
+  if (store) setPref(UK, UNIT);
   refreshAll();
 }
 function setMoney(m, store) {
   MONEYC = MONEY.includes(m) ? m : 'EUR';
-  if (store) {
-    try {
-      localStorage.setItem(MK, MONEYC);
-    } catch (e) {}
-  }
+  if (store) setPref(MK, MONEYC);
   refreshAll();
 }
 // Settings: the Units, Currency, Language and Theme fields open their wheel.
-$('unitBtn').onclick = () =>
-  picker({
-    icon: 'ruler',
-    title: 'units_pick',
-    labels: UNITS.map(x => UNIT_LABEL[x]),
-    sel: UNITS.indexOf(UNIT),
-    loop: false,
-    sub: i => tx('u_' + UNITS[i]),
-    onOk: i => setUnit(UNITS[i], true),
-  });
-$('moneyBtn').onclick = () =>
-  picker({
-    icon: 'money',
-    title: 'money_pick',
-    labels: MONEY.map(moneyLabel),
-    sel: MONEY.indexOf(MONEYC),
-    loop: false,
-    sub: () => tx('money_note'),
-    onOk: i => setMoney(MONEY[i], true),
-  });
+$('unitBtn').onclick = () => unitsWheel({ sel: UNITS.indexOf(UNIT), onOk: i => setUnit(UNITS[i], true) });
+$('moneyBtn').onclick = () => moneyWheel({ sel: MONEY.indexOf(MONEYC), onOk: i => setMoney(MONEY[i], true) });
+// Language: the texts follow the wheel while it turns; Cancel goes back to the saved language.
 $('langBtn').onclick = () => {
   const orig = LANG;
   picker({
     icon: 'globe',
     title: 'lang_pick',
     labels: LANGS.map(l => l[1]),
-    sel: Math.max(
-      0,
-      LANGS.findIndex(l => l[0] === LANG),
-    ),
+    sel: langIndex(),
     loop: true,
     onPick: i => setLang(LANGS[i][0], false),
     onOk: i => setLang(LANGS[i][0], true),
     onCancel: () => setLang(orig, false),
   });
 };
-// Theme: the wheel shows each theme while scrolling; Cancel goes back to the saved one.
+// Theme: Cancel goes back to the saved one.
 $('themeBtn').onclick = () =>
-  picker({
-    icon: 'theme',
+  themeWheel({
     title: 'set_theme',
-    labels: THEMES.map(t => tx('theme_' + t)),
     sel: THEMES.indexOf(THEME),
-    loop: false,
-    sub: () => tx('theme_sub'),
-    onPick: i => applyTheme(THEMES[i]),
     onOk: i => setTheme(THEMES[i], true),
     onCancel: () => applyTheme(THEME),
   });
@@ -979,9 +873,8 @@ function renderSave() {
       esc(tx('b_over')) +
       '</button></div>';
     $('pf-load').onclick = () => {
-      S = norm(pendingFile);
+      useFileData(pendingFile);
       pendingFile = null;
-      cacheSave();
       render();
       renderSave();
       status(tx('st_loaded'));
@@ -996,6 +889,12 @@ function renderSave() {
   } else p.classList.add('hide');
   $('sv-count').textContent = tx('b_count', { c: S.cars.length, f: S.fuel.length, b: S.buys.length });
   renderInstall();
+}
+// Take the data d read from konso.json: the app's data and its localStorage copy are now the file's.
+function useFileData(d) {
+  S = norm(d);
+  cacheSave();
+  setPref(UNSAVED, '');
 }
 // Called by MainActivity once the user has picked a backup folder (name = folder name).
 // If the folder already contains a konso.json and the app has data too, the user chooses which to keep
@@ -1013,8 +912,7 @@ window.onFolderPicked = function (name) {
       const d = readFileData(),
         has = S.fuel.length || S.buys.length;
       if (d && !has) {
-        S = norm(d);
-        cacheSave();
+        useFileData(d);
         status(tx('st_loaded'));
       } else if (d && has) {
         pendingFile = d;
@@ -1036,8 +934,7 @@ $('sv-reload').onclick = () => {
   try {
     const d = readFileData();
     if (d) {
-      S = norm(d);
-      cacheSave();
+      useFileData(d);
       render();
       status(tx('st_reloaded'));
     } else status(tx('st_nofile'));
@@ -1065,8 +962,7 @@ $('sv-import').onclick = () => {
       return;
     }
     S = norm(d);
-    persist();
-    render();
+    commit();
     renderSave();
     status(tx('st_import_ok'));
   } catch (e) {
@@ -1129,13 +1025,7 @@ function renderNews() {
 
 // localStorage key of the date of the last backup file saved.
 const EK = KP + 'export';
-function lastExport() {
-  try {
-    return localStorage.getItem(EK) || '';
-  } catch (e) {
-    return '';
-  }
-}
+const lastExport = () => pref(EK) || '';
 // Ask the browser not to clear the data when space runs low (granted to installed apps).
 function keepStorage() {
   try {
@@ -1168,9 +1058,7 @@ async function exportFile() {
     a.remove();
     setTimeout(() => URL.revokeObjectURL(a.href), 10000);
   }
-  try {
-    localStorage.setItem(EK, today());
-  } catch (e) {}
+  setPref(EK, today());
   keepStorage();
   renderSave();
   status(tx('st_exported'));
@@ -1270,12 +1158,8 @@ function installAdvice() {
   if (NA || installed || standalone()) return;
   // Not over the first-launch screens or another dialog: it will be shown at the next start.
   if (!['lang', 'picker', 'dlg'].every(id => $(id).classList.contains('hide'))) return;
-  try {
-    if (localStorage.getItem(IK)) return;
-    localStorage.setItem(IK, today());
-  } catch (e) {
-    return;
-  }
+  // shown once; not at all when the browser refuses to remember it (it would come back each time)
+  if (pref(IK) || !setPref(IK, today())) return;
   showAdvice();
 }
 // What the advice dialog says, written for people who know nothing about apps or code: why to
@@ -1346,9 +1230,11 @@ function initWeb() {
 // The OCR engine (Tesseract.js), created on first use and kept for the next receipts.
 let ocrWorker = null;
 // Engine files and the French language model are bundled in vendor/ and served by the app itself:
-// no download, no network. tick receives the progress, onErr the engine errors.
+// no download, no network. The engine's script is only loaded for the first receipt, so the app
+// starts faster. tick receives the progress, onErr the engine errors.
 async function getWorker(tick, onErr) {
   if (ocrWorker) return ocrWorker;
+  await loadScript('vendor/tesseract.min.js');
   const base = new URL('vendor/', location.href).href;
   ocrWorker = await Tesseract.createWorker('fra', 1, {
     workerPath: base + 'worker.min.js',
@@ -1424,7 +1310,7 @@ async function prepImage(file) {
 // (6 = single block, 4 = single column), keep the reading whose parsed values are the most complete,
 // fill the form and show what was read. Gives up if the engine does not progress for 60 s.
 function initScan() {
-  if (typeof Tesseract === 'undefined' || typeof TicketParse === 'undefined') return;
+  if (typeof TicketParse === 'undefined') return;
   $('scan').classList.remove('hide');
   $('scanBtn').classList.remove('hide');
   const box = $('scanres');
@@ -1520,11 +1406,12 @@ function initScan() {
         ' · ' +
         (r.date ? fdate(r.date) : esc(tx('ocr_date_q'))) +
         '<br>' +
-        (r.litres ? fmt(r.litres) + ' L' : '? L') +
+        // in the units and currency chosen by the user, like the rest of the app
+        (r.litres ? fmt(vol(r.litres)) + ' ' + VU() : '? ' + VU()) +
         ' · ' +
-        (r.prix ? fmt(r.prix, 3) + ' €/L' : '? €/L') +
+        (r.prix ? stPrice(r.prix) : '? ' + curSym() + '/' + VU()) +
         ' · ' +
-        (r.montant ? money(r.montant) : '? €') +
+        (r.montant ? money(r.montant) : '? ' + curSym()) +
         ' · ' +
         (fuelOk ? esc(fuelLabel(r.carburant)) : '? ' + esc(tx('fuel'))) +
         warns.map(w => '<div class="w">' + esc(w) + '</div>').join('') +
@@ -1549,6 +1436,8 @@ function initScan() {
     } finally {
       clearInterval(timer);
       busy = false;
+      // Android app: the photo taken with the camera for this scan is no longer needed
+      if (NA && typeof NA.photoDone === 'function') NA.photoDone();
     }
   });
 }
@@ -1576,24 +1465,16 @@ function showTips() {
   $('scanHint').classList.toggle('hide', !first);
   $('fillTip').classList.toggle('hide', !first);
 }
-// Fuel field of the fill-up form: a field button that opens the wheel. The value ('' = to choose)
-// is kept in the button's value attribute, so the code reads $('fc').value like a form field.
-function setFormFuel(v) {
-  $('fc').value = v;
-  $('fc').textContent = v ? fuelLabel(v) : tx('fuel_choose');
-}
-$('fc').onclick = () =>
-  picker({
-    icon: 'pump',
-    title: 'fuel',
-    labels: FUELV.map(fuelLabel),
-    sel: Math.max(0, FUELV.indexOf($('fc').value || defaultFuel())),
-    loop: false,
-    onOk: i => {
-      setFormFuel(FUELV[i]);
-      setFuelPending(false);
-    },
-  });
+// Fuel field of the fill-up form ('' = to choose, after a receipt whose fuel could not be read).
+const setFormFuel = wheelField('fc', {
+  values: FUELV,
+  label: fuelLabel,
+  icon: 'pump',
+  title: 'fuel',
+  empty: 'fuel_choose',
+  fallback: () => defaultFuel(),
+  onChange: () => setFuelPending(false),
+});
 ['fk', 'fl', 'fe'].forEach(i => $(i).addEventListener('input', live));
 // Litres, price per litre and amount: two of them give the third, so a receipt can be typed in the
 // order it reads (e.g. litres and price, or amount and price). fillOrder: the fields of the three
@@ -1697,14 +1578,13 @@ $('addF').onclick = () => {
     c: $('fc').value,
     s: $('fs').value.trim(),
   });
-  S.fuel.sort((a, b) => b.d.localeCompare(a.d) || b.id - a.id);
+  S.fuel.sort(byDate);
   ['fk', 'fs'].forEach(i => ($(i).value = ''));
   fillReset();
   tried = false;
   setFuelPending(false);
   live();
-  persist();
-  render();
+  commit();
   applyCarDefaults();
 };
 
@@ -1712,21 +1592,8 @@ $('addF').onclick = () => {
 // Purchase form
 // ================================================================================================
 
-// Purchase category: a field button that opens the wheel. The chosen value is kept in the
-// button's value attribute, so the save code reads $('bc').value like a form field.
-function setCat(v) {
-  $('bc').value = v;
-  $('bc').textContent = catLabel(v);
-}
-$('bc').onclick = () =>
-  picker({
-    icon: 'wrench',
-    title: 'category',
-    labels: CATSHOW.map(catLabel),
-    sel: Math.max(0, CATSHOW.indexOf($('bc').value)),
-    loop: false,
-    onOk: i => setCat(CATSHOW[i]),
-  });
+// Purchase category.
+const setCat = wheelField('bc', { values: CATSHOW, label: catLabel, icon: 'wrench', title: 'category' });
 $('be').addEventListener('input', () => {
   if (+$('be').value > 0) $('be').closest('.f').classList.remove('todo', 'need');
 });
@@ -1750,10 +1617,9 @@ $('addB').onclick = () => {
     k: Math.round(distIn(+$('bk').value || 0)),
     s: $('bs').value.trim(),
   });
-  S.buys.sort((a, b) => b.d.localeCompare(a.d) || b.id - a.id);
+  S.buys.sort(byDate);
   ['be', 'bn', 'bk', 'bs'].forEach(i => ($(i).value = ''));
-  persist();
-  render();
+  commit();
 };
 
 // ================================================================================================
@@ -1780,8 +1646,7 @@ function delClick(kind, id, btn) {
   }
   S[kind] = S[kind].filter(x => x.id !== id);
   armed = null;
-  persist();
-  render();
+  commit();
 }
 // Bin icon of the delete buttons.
 const TRASH =
@@ -1844,12 +1709,8 @@ function buyRow(b) {
 
 // Fill-up and purchase histories of the selected car.
 function renderLists() {
-  $('fl-list').innerHTML = FU().length
-    ? FU().map(fuelRow).join('')
-    : '<div class="empty">' + esc(tx('empty_fuel')) + '</div>';
-  $('bl-list').innerHTML = BU().length
-    ? BU().map(buyRow).join('')
-    : '<div class="empty">' + esc(tx('empty_buys')) + '</div>';
+  $('fl-list').innerHTML = FU().length ? FU().map(fuelRow).join('') : emptyHtml('empty_fuel');
+  $('bl-list').innerHTML = BU().length ? BU().map(buyRow).join('') : emptyHtml('empty_buys');
   document.querySelectorAll('.del').forEach(b => (b.onclick = () => delClick(b.dataset.k, +b.dataset.i, b)));
 }
 
@@ -1862,11 +1723,11 @@ function renderStats() {
     E = F.reduce((a, x) => a + x.e, 0); // total spent on fuel
   const st = (v, l) => `<div class="stat"><b>${v}</b><span>${esc(l)}</span></div>`;
   $('sf').innerHTML = F.length
-    ? st(fmtCons(cons(km, L)) + '<small style="font-size:14px"> ' + CU() + '</small>', tx('s_avg')) +
+    ? st(fmtCons(cons(km, L)) + '<small> ' + CU() + '</small>', tx('s_avg')) +
       st(money((E / dist(km)) * 100), tx('s_cost100')) +
       st(money(E / vol(L), 3), tx('s_price')) +
       st(fmt(dist(km), 0) + ' ' + DU(), tx('s_km'))
-    : '<div class="empty" style="grid-column:1/-1">' + esc(tx('s_empty')) + '</div>';
+    : '<div class="empty wide">' + esc(tx('s_empty')) + '</div>';
   $('sfn').textContent = '';
   const BT = B.reduce((a, x) => a + x.e, 0); // total spent on purchases
   $('sx').innerHTML =
@@ -1874,25 +1735,19 @@ function renderStats() {
       ? `<div class="kv"><span>${esc(tx('fuel'))}</span><span>${money(E)}</span></div>` +
         `<div class="kv"><span>${esc(tx('buys'))}</span><span>${money(BT)}</span></div>` +
         `<div class="kv tot"><span>${esc(tx('s_total'))}</span><span>${money(E + BT)}</span></div>`
-      : '<div class="empty">' + esc(tx('s_nospend')) + '</div>';
+      : emptyHtml('s_nospend');
   // Purchases by category, largest first, each with a bar proportional to the largest.
   const by = {};
   B.forEach(b => (by[b.c] = (by[b.c] || 0) + b.e));
   const ent = Object.entries(by).sort((a, b) => b[1] - a[1]),
     mx = ent.length ? ent[0][1] : 1;
+  const catRow = ([c, v]) =>
+    '<div class="catrow">' +
+    `<div class="catname"><span>${esc(catLabel(c))}</span><b>${money(v)}</b></div>` +
+    `<div class="bar"><i style="width:${(v / mx) * 100}%"></i></div>` +
+    '</div>';
   $('cats').innerHTML = ent.length
-    ? '<div class="note" style="margin:0 0 8px">' +
-      esc(tx('s_by_cat')) +
-      '</div>' +
-      ent
-        .map(
-          ([c, v]) =>
-            '<div style="margin-bottom:12px">' +
-            `<div style="display:flex;justify-content:space-between;font-size:14px"><span>${esc(catLabel(c))}</span><b style="font-weight:500">${money(v)}</b></div>` +
-            `<div class="bar"><i style="width:${(v / mx) * 100}%"></i></div>` +
-            '</div>',
-        )
-        .join('')
+    ? '<div class="note cats">' + esc(tx('s_by_cat')) + '</div>' + ent.map(catRow).join('')
     : '';
 }
 
@@ -1900,9 +1755,15 @@ function renderStats() {
 // Charts (Stats tab)
 // ================================================================================================
 
-// Chart helpers: short month name, "DD/MM" label, and round axis values.
+// The charts are SVG drawings, 600 units wide (W), scaled to their card. Each one is built the same
+// way: chartScale() gives the round values of its vertical axis and Y(v), chartStart() opens the
+// drawing with the grid and the axis labels, chartPut() puts it in its box with its information
+// bubble (.tip), wireTip() connects the bubble to the finger or the pointer.
+const CHART_W = 600;
+// Chart helpers: short month name, "DD/MM" label.
 const monthName = i => new Date(2000, i, 1).toLocaleDateString(LOC, { month: 'short' });
 const sd = s => s.slice(8, 10) + '/' + s.slice(5, 7);
+// About n round values covering lo..hi (axis labels): steps of 1, 2 or 5 times a power of ten.
 function niceTicks(lo, hi, n) {
   const raw = (hi - lo) / n || 1,
     p = Math.pow(10, Math.floor(Math.log10(raw))),
@@ -1913,6 +1774,50 @@ function niceTicks(lo, hi, n) {
   for (let v = a; v <= hi + st * 0.999; v += st) t.push(+v.toFixed(6));
   return t;
 }
+// Round values around lo..hi with 15 % room above and below. All values equal (a range below
+// 1e-6 is rounding noise): minRange is used instead, or niceTicks() would make billions of ticks.
+function paddedTicks(lo, hi, minRange) {
+  const pad = (hi - lo > 1e-6 ? hi - lo : minRange) * 0.15;
+  return niceTicks(lo - pad, hi + pad, 4);
+}
+// Vertical scale of a chart with margins m and height H: the axis values ticks (first = bottom,
+// last = top) and Y(v), the position of value v.
+function chartScale(ticks, m, H) {
+  const y0 = ticks[0],
+    y1 = ticks[ticks.length - 1],
+    ih = H - m.t - m.b;
+  return { ticks, ih, Y: v => m.t + ih * (1 - (v - y0) / (y1 - y0)) };
+}
+// Start of the SVG of a chart: its size, its accessible name, then a grid line and a label (text
+// of label(v)) for each axis value.
+function chartStart(H, m, sc, label, name) {
+  let s = `<svg viewBox="0 0 ${CHART_W} ${H}" role="img" aria-label="${esc(name)}">`;
+  sc.ticks.forEach(v => {
+    const y = sc.Y(v);
+    s += `<line class="grid" x1="${m.l}" x2="${CHART_W - m.r}" y1="${y}" y2="${y}"/>`;
+    s += `<text x="${m.l - 6}" y="${y + 4}" text-anchor="end">${label(v)}</text>`;
+  });
+  return s;
+}
+// The vertical line that follows the finger (hidden until then), id = its element id.
+const cursorLine = (id, m, sc) =>
+  `<line id="${id}" class="cursor hide" y1="${m.t}" y2="${m.t + sc.ih}"/>`;
+// Put the drawing s (from chartStart()) in box with its bubble; returns the <svg> element.
+function chartPut(box, s) {
+  box.innerHTML = s + '</svg><div class="tip"></div>';
+  return box.querySelector('svg');
+}
+// Where the pointer is, in chart units (0..CHART_W), and the chart's rectangle on screen.
+function chartX(e, svg) {
+  const r = svg.getBoundingClientRect();
+  return { x: ((e.clientX - r.left) / r.width) * CHART_W, r };
+}
+// Hide what follows the pointer in box: the bubble, and the elements els (cursor line, dot).
+const chartHide = (box, els) => () => {
+  els.forEach(e => e.classList.add('hide'));
+  box.querySelector('.tip').style.display = 'none';
+};
+
 // Information bubbles of the charts, with a finger:
 // - short tap: the bubble stays; the next tap anywhere on the screen (bubble included) closes it and
 //   opens nothing (a document listener closes it before the chart sees the tap);
@@ -1967,13 +1872,13 @@ function wireTip(svg, show, hide) {
   });
   svg.addEventListener('contextmenu', e => e.preventDefault());
 }
-// Fill and place the bubble of a chart: x in chart coordinates (0..W), kept away from the edges.
-// The CSS draws it 5 % of the screen height above the chart so the finger does not hide it.
-function tipShow(box, html, x, W, rect) {
+// Fill and place the bubble of a chart: x in chart coordinates (0..CHART_W), kept away from the
+// edges. The CSS draws it 5 % of the screen height above the chart so the finger does not hide it.
+function tipShow(box, html, x, rect) {
   const t = box.querySelector('.tip');
   t.innerHTML = html;
   t.style.display = 'block';
-  const px = Math.max(60, Math.min(rect.width - 60, (x / W) * rect.width));
+  const px = Math.max(60, Math.min(rect.width - 60, (x / CHART_W) * rect.width));
   t.style.left = px + 'px';
 }
 // The charts are drawn 600 units wide and scaled to their card. To keep their labels at 12 px on
@@ -1985,20 +1890,20 @@ function watchChartScale() {
   const ro = new ResizeObserver(entries =>
     entries.forEach(en => {
       const w = en.contentRect.width;
-      if (w > 0) en.target.style.setProperty('--chart-k', (600 / w).toFixed(3));
+      if (w > 0) en.target.style.setProperty('--chart-k', (CHART_W / w).toFixed(3));
     }),
   );
   ['c1', 'c2', 'c3'].forEach(id => ro.observe($(id)));
 }
 // Stats > Consumption per fill-up: one point per fill-up, dashed line = average, the last value
-// highlighted. Drawn as SVG (600 x 220 coordinates, scaled to the width of the screen).
+// highlighted.
 function lineChart() {
   const box = $('c1'),
     data = [...FU()]
       .sort((a, b) => a.d.localeCompare(b.d) || a.id - b.id)
       .map(f => ({ d: f.d, v: cons(f.k, f.l), e: (f.e / dist(f.k)) * 100, k: f.k, l: f.l }));
   if (data.length < 2) {
-    box.innerHTML = '<div class="empty">' + esc(tx('s_need2')) + '</div>';
+    box.innerHTML = emptyHtml('s_need2');
     $('c1s').textContent = '';
     return;
   }
@@ -2006,68 +1911,46 @@ function lineChart() {
     data.reduce((a, x) => a + x.k, 0),
     data.reduce((a, x) => a + x.l, 0),
   );
-  const W = 600,
-    H = 220,
+  const H = 220,
     m = { l: 52, r: 12, t: 26, b: 34 },
-    iw = W - m.l - m.r,
-    ih = H - m.t - m.b;
-  const vs = data.map(x => x.v),
-    lo = Math.min(...vs, avg),
-    hi = Math.max(...vs, avg),
-    // a range below 1e-6 is rounding noise (all values equal): use 1, or niceTicks() would make
-    // billions of ticks
-    pad = (hi - lo > 1e-6 ? hi - lo : 1) * 0.15;
-  const tk = niceTicks(lo - pad, hi + pad, 4),
-    y0 = tk[0],
-    y1 = tk[tk.length - 1];
-  const X = i => m.l + (iw * i) / (data.length - 1),
-    Y = v => m.t + ih * (1 - (v - y0) / (y1 - y0));
-  let s = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(tx('s_chart1'))}">`;
-  tk.forEach(v => {
-    s += `<line class="grid" x1="${m.l}" x2="${W - m.r}" y1="${Y(v)}" y2="${Y(v)}"/><text x="${m.l - 6}" y="${Y(v) + 4}" text-anchor="end">${fmt(v, v % 1 ? 1 : 0)}</text>`;
-  });
-  s += `<line x1="${m.l}" x2="${W - m.r}" y1="${Y(avg)}" y2="${Y(avg)}" stroke="var(--on-surf-v)" stroke-width="1.5" stroke-dasharray="5 4"/>`;
-  s += `<text x="${W - m.r}" y="${Y(avg) - 5}" text-anchor="end">${esc(tx('chart_avg'))} ${fmt(avg, 1)}</text>`;
-  s += `<polyline fill="none" stroke="var(--s1)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" points="${data.map((x, i) => X(i) + ',' + Y(x.v)).join(' ')}"/>`;
-  data.forEach((x, i) => {
-    s += `<circle cx="${X(i)}" cy="${Y(x.v)}" r="4" fill="var(--s1)" stroke="var(--surf)" stroke-width="2"/>`;
-  });
-  const lab = [0, Math.floor((data.length - 1) / 2), data.length - 1].filter((v, i, a) => a.indexOf(v) === i);
+    iw = CHART_W - m.l - m.r,
+    vs = data.map(x => x.v),
+    sc = chartScale(paddedTicks(Math.min(...vs, avg), Math.max(...vs, avg), 1), m, H),
+    Y = sc.Y,
+    X = i => m.l + (iw * i) / (data.length - 1),
+    lastI = data.length - 1;
+  let s = chartStart(H, m, sc, v => fmt(v, v % 1 ? 1 : 0), tx('s_chart1'));
+  s += `<line class="avg" x1="${m.l}" x2="${CHART_W - m.r}" y1="${Y(avg)}" y2="${Y(avg)}"/>`;
+  s += `<text x="${CHART_W - m.r}" y="${Y(avg) - 5}" text-anchor="end">${esc(tx('chart_avg'))} ${fmt(avg, 1)}</text>`;
+  s += `<polyline class="line s1" points="${data.map((x, i) => X(i) + ',' + Y(x.v)).join(' ')}"/>`;
+  data.forEach((x, i) => (s += `<circle class="dot s1" cx="${X(i)}" cy="${Y(x.v)}" r="4"/>`));
+  // dates under the chart: first, middle and last fill-up
+  const lab = [0, Math.floor(lastI / 2), lastI].filter((v, i, a) => a.indexOf(v) === i);
   lab.forEach(i => {
-    s += `<text x="${X(i)}" y="${H - 6}" text-anchor="${i === 0 ? 'start' : i === data.length - 1 ? 'end' : 'middle'}">${sd(data[i].d)}</text>`;
+    const anchor = i === 0 ? 'start' : i === lastI ? 'end' : 'middle';
+    s += `<text x="${X(i)}" y="${H - 6}" text-anchor="${anchor}">${sd(data[i].d)}</text>`;
   });
-  const lastI = data.length - 1;
-  s += `<text x="${X(lastI)}" y="${Y(data[lastI].v) - 9}" text-anchor="end" style="fill:var(--on-surf);font-weight:700">${fmt(data[lastI].v, 1)}</text>`;
-  s += `<line id="c1v" y1="${m.t}" y2="${m.t + ih}" stroke="var(--on-surf-v)" stroke-width="1" style="display:none"/><circle id="c1h" r="6" fill="var(--s1)" stroke="var(--surf)" stroke-width="2" style="display:none"/></svg><div class="tip"></div>`;
-  box.innerHTML = s;
-  const svg = box.querySelector('svg'),
+  s += `<text class="last" x="${X(lastI)}" y="${Y(data[lastI].v) - 9}" text-anchor="end">${fmt(data[lastI].v, 1)}</text>`;
+  s += cursorLine('c1v', m, sc) + '<circle id="c1h" class="dot s1 hide" r="6"/>';
+  const svg = chartPut(box, s),
     vl = svg.querySelector('#c1v'),
     hc = svg.querySelector('#c1h');
   const move = e => {
-    const r = svg.getBoundingClientRect(),
-      px = ((e.clientX - r.left) / r.width) * W;
-    let i = Math.round(((px - m.l) / iw) * (data.length - 1));
-    i = Math.max(0, Math.min(data.length - 1, i));
-    const d = data[i];
+    const { x, r } = chartX(e, svg),
+      i = Math.max(0, Math.min(lastI, Math.round(((x - m.l) / iw) * lastI))),
+      d = data[i];
     vl.setAttribute('x1', X(i));
     vl.setAttribute('x2', X(i));
-    vl.style.display = '';
     hc.setAttribute('cx', X(i));
     hc.setAttribute('cy', Y(d.v));
-    hc.style.display = '';
-    tipShow(
-      box,
-      `<b>${fdate(d.d)}</b><br>${fmtCons(d.v)} ${CU()}<br>${money(d.e)} / 100 ${DU()}<br>${fmt(dist(d.k), 0)} ${DU()} · ${fmt(vol(d.l))} ${VU()}`,
-      X(i),
-      W,
-      r,
-    );
+    vl.classList.remove('hide');
+    hc.classList.remove('hide');
+    const html =
+      `<b>${fdate(d.d)}</b><br>${fmtCons(d.v)} ${CU()}<br>${money(d.e)} / 100 ${DU()}` +
+      `<br>${fmt(dist(d.k), 0)} ${DU()} · ${fmt(vol(d.l))} ${VU()}`;
+    tipShow(box, html, X(i), r);
   };
-  wireTip(svg, move, () => {
-    vl.style.display = 'none';
-    hc.style.display = 'none';
-    box.querySelector('.tip').style.display = 'none';
-  });
+  wireTip(svg, move, chartHide(box, [vl, hc]));
   const last = data[lastI].v,
     diff = last - avg;
   $('c1s').innerHTML = tx('last_fill', {
@@ -2076,75 +1959,60 @@ function lineChart() {
     a: fmtCons(avg),
   });
 }
+// Spending of the selected car per month: {'YYYY-MM': {f: fuel, b: purchases}}.
+function spendByMonth() {
+  const by = {},
+    add = (d, k, e) => ((by[d.slice(0, 7)] = by[d.slice(0, 7)] || { f: 0, b: 0 })[k] += e);
+  FU().forEach(f => add(f.d, 'f', f.e));
+  BU().forEach(b => add(b.d, 'b', b.e));
+  return by;
+}
 // Stats > Spending per month: last 6 months, fuel (blue) and purchases (orange) stacked.
 function barChart() {
   const box = $('c2'),
-    by = {};
-  FU().forEach(f => {
-    const k = f.d.slice(0, 7);
-    (by[k] = by[k] || { f: 0, b: 0 }).f += f.e;
-  });
-  BU().forEach(b => {
-    const k = b.d.slice(0, 7);
-    (by[k] = by[k] || { f: 0, b: 0 }).b += b.e;
-  });
-  const keys = Object.keys(by).sort().slice(-6);
+    by = spendByMonth(),
+    keys = Object.keys(by).sort().slice(-6);
   if (!keys.length) {
-    box.innerHTML = '<div class="empty">' + esc(tx('s_nospend')) + '</div>';
+    box.innerHTML = emptyHtml('s_nospend');
     return;
   }
-  const W = 600,
-    H = 230,
+  const H = 230,
     m = { l: 56, r: 10, t: 30, b: 34 },
-    iw = W - m.l - m.r,
-    ih = H - m.t - m.b;
-  const mx = Math.max(...keys.map(k => by[k].f + by[k].b)),
-    tk = niceTicks(0, mx * 1.05, 4),
-    y1 = tk[tk.length - 1];
-  const Y = v => m.t + ih * (1 - v / y1),
+    iw = CHART_W - m.l - m.r,
+    mx = Math.max(...keys.map(k => by[k].f + by[k].b)),
+    sc = chartScale(niceTicks(0, mx * 1.05, 4), m, H),
+    Y = sc.Y,
     band = iw / keys.length,
-    bw = Math.min(56, band * 0.6);
-  let s = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(tx('s_chart2'))}">`;
-  tk.forEach(v => {
-    s += `<line class="grid" x1="${m.l}" x2="${W - m.r}" y1="${Y(v)}" y2="${Y(v)}"/><text x="${m.l - 6}" y="${Y(v) + 4}" text-anchor="end">${fmt(v, 0)}</text>`;
-  });
+    bw = Math.min(56, band * 0.6),
+    month = k => esc(monthName(+k.slice(5, 7) - 1));
+  let s = chartStart(H, m, sc, v => fmt(v, 0), tx('s_chart2'));
   keys.forEach((k, i) => {
     const d = by[k],
       cx = m.l + band * (i + 0.5),
-      x = cx - bw / 2,
-      [yy, mm] = k.split('-'),
-      hf = (ih * d.f) / y1,
-      hb = (ih * d.b) / y1;
+      x = cx - bw / 2;
+    // fuel at the bottom (square top when purchases are stacked on it), purchases above, 2 units apart
     if (d.f > 0)
-      s += `<rect x="${x}" y="${Y(d.f)}" width="${bw}" height="${Math.max(hf, 1)}" rx="${d.b > 0 ? 0 : 4}" fill="var(--s1)"/>`;
+      s += `<rect class="s1" x="${x}" y="${Y(d.f)}" width="${bw}" height="${Math.max(Y(0) - Y(d.f), 1)}" rx="${d.b > 0 ? 0 : 4}"/>`;
     if (d.b > 0)
-      s += `<rect x="${x}" y="${Y(d.f + d.b)}" width="${bw}" height="${Math.max(hb - (d.f > 0 ? 2 : 0), 1)}" rx="4" fill="var(--s2)"/>`;
-    s += `<text x="${cx}" y="${Y(d.f + d.b) - 5}" text-anchor="middle" style="fill:var(--on-surf);font-weight:600">${fmt(d.f + d.b, 0)}</text>`;
-    s += `<text x="${cx}" y="${H - 6}" text-anchor="middle">${esc(monthName(+mm - 1))} ${yy.slice(2)}</text>`;
-    s += `<rect class="hit" data-i="${i}" x="${m.l + band * i}" y="${m.t}" width="${band}" height="${ih}" fill="transparent"/>`;
+      s += `<rect class="s2" x="${x}" y="${Y(d.f + d.b)}" width="${bw}" height="${Math.max(Y(d.f) - Y(d.f + d.b) - (d.f > 0 ? 2 : 0), 1)}" rx="4"/>`;
+    s += `<text class="sum" x="${cx}" y="${Y(d.f + d.b) - 5}" text-anchor="middle">${fmt(d.f + d.b, 0)}</text>`;
+    s += `<text x="${cx}" y="${H - 6}" text-anchor="middle">${month(k)} ${k.slice(2, 4)}</text>`;
+    s += `<rect class="hit" data-i="${i}" x="${m.l + band * i}" y="${m.t}" width="${band}" height="${sc.ih}" fill="transparent"/>`;
   });
-  s += `</svg><div class="tip"></div>`;
-  box.innerHTML = s;
-  const svg = box.querySelector('svg');
+  const svg = chartPut(box, s);
   const show = e => {
     const el = document.elementFromPoint(e.clientX, e.clientY),
       h = el && el.closest ? el.closest('.hit') : null;
     if (!h) return;
     const i = +h.dataset.i,
-      d = by[keys[i]],
-      r = svg.getBoundingClientRect(),
-      [yy, mm] = keys[i].split('-');
-    tipShow(
-      box,
-      `<b>${esc(monthName(+mm - 1))} ${yy}</b><br>${esc(tx('fuel'))} : ${money(d.f)}<br>${esc(tx('buys'))} : ${money(d.b)}<br>${esc(tx('s_total'))} : ${money(d.f + d.b)}`,
-      m.l + band * (i + 0.5),
-      W,
-      r,
-    );
+      k = keys[i],
+      d = by[k],
+      html =
+        `<b>${month(k)} ${k.slice(0, 4)}</b><br>${esc(tx('fuel'))} : ${money(d.f)}` +
+        `<br>${esc(tx('buys'))} : ${money(d.b)}<br>${esc(tx('s_total'))} : ${money(d.f + d.b)}`;
+    tipShow(box, html, m.l + band * (i + 0.5), svg.getBoundingClientRect());
   };
-  wireTip(svg, show, () => {
-    box.querySelector('.tip').style.display = 'none';
-  });
+  wireTip(svg, show, chartHide(box, []));
 }
 
 // ================================================================================================
@@ -2157,28 +2025,23 @@ function barChart() {
 const SK = KP + 'svc-seen',
   svcShown = new Set();
 const svcKey = (c, i) => c.id + '|' + i.ref;
-function svcSeen(k) {
-  try {
-    return (JSON.parse(localStorage.getItem(SK)) || {})[k.split('|')[0]] === k;
-  } catch (e) {
-    return false;
-  }
-}
+const svcSeen = k => prefJson(SK, {})[k.split('|')[0]] === k;
 function svcMarkSeen(k) {
-  try {
-    const m = JSON.parse(localStorage.getItem(SK)) || {};
-    m[k.split('|')[0]] = k;
-    localStorage.setItem(SK, JSON.stringify(m));
-  } catch (e) {}
+  const m = prefJson(SK, {});
+  m[k.split('|')[0]] = k;
+  setPref(SK, JSON.stringify(m));
 }
 // Dialog in the middle of the screen. btns: [{t: text, tonal: lighter style, fn: action}].
 // icon: a key of ICON, shown in the app's colour; without it, the amber wrench of the service reminder.
+// Android's Back button presses dlgBack: the lighter button (Cancel, Not yet…), or the only one.
+let dlgBack = null;
 function dialog(title, html, btns, icon) {
   $('dlgP').setAttribute('d', ICON[icon] || ICON.wrench);
   $('dlgP').parentNode.style.color = icon ? 'var(--primary)' : '';
   $('dlgT').textContent = title;
   $('dlgM').innerHTML = html;
   $('dlgB').innerHTML = '';
+  dlgBack = null;
   btns.forEach(b => {
     const e = document.createElement('button');
     e.className = 'btn' + (b.tonal ? ' tonal' : '');
@@ -2188,6 +2051,7 @@ function dialog(title, html, btns, icon) {
       if (b.fn) b.fn();
     };
     $('dlgB').appendChild(e);
+    if (b.tonal || btns.length === 1) dlgBack = e;
   });
   $('dlg').classList.remove('hide');
 }
@@ -2263,8 +2127,7 @@ function svcUI() {
 function svcDoneToday() {
   const c = curCar();
   c.svcDone = today();
-  persist();
-  render();
+  commit();
   dialog(tx('svc_done_ok_title'), '<p>' + tx('svc_done_ok_msg') + '</p>', [{ t: tx('ok') }]);
 }
 $('svcBar').onclick = () =>
@@ -2287,8 +2150,7 @@ $('svcKmBtn').onclick = () => {
     loop: false,
     onOk: i => {
       c.svcKm = round3(distIn(SVC_KM[i]));
-      persist();
-      render();
+      commit();
       status(tx('svc_saved', { km: kmTxt(c.svcKm) }));
     },
   });
@@ -2303,8 +2165,7 @@ $('svcKmBtn').onclick = () => {
 let carEditing = null,
   carDelArmed = false;
 // Car icon of the garage list (Material "directions_car").
-const CAR_SVG =
-  '<svg class="i" viewBox="0 0 24 24"><path d="M18.92 6.01C18.72 5.42 18.16 5 17.5 5h-11c-.66 0-1.21.42-1.42 1.01L3 12v8c0 .55.45 1 1 1h1c.55 0 1-.45 1-1v-1h12v1c0 .55.45 1 1 1h1c.55 0 1-.45 1-1v-8l-2.08-5.99zM6.5 16c-.83 0-1.5-.67-1.5-1.5S5.67 13 6.5 13s1.5.67 1.5 1.5S7.33 16 6.5 16zm11 0c-.83 0-1.5-.67-1.5-1.5s.67-1.5 1.5-1.5 1.5.67 1.5 1.5-.67 1.5-1.5 1.5zM5 11l1.5-4.5h11L19 11H5z"/></svg>';
+const CAR_SVG = iconSvg('car');
 // Check mark in place of the car icon, on the line of the car followed by the other tabs.
 const CHECK_SVG =
   '<svg class="i" viewBox="0 0 24 24"><path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/></svg>';
@@ -2316,24 +2177,21 @@ const carCounts = id => ({
   f: S.fuel.filter(x => x.car === id).length,
   b: S.buys.filter(x => x.car === id).length,
 });
-// Car selector in the top bar: the options of the (invisible) menu and the name shown in the middle.
+// Car selector in the top bar: the name of the selected car, in the middle, and the garage list.
 function renderCars() {
-  const sel = $('car');
-  sel.innerHTML = S.cars
-    .map(
-      c =>
-        '<option value="' +
-        esc(c.id) +
-        '"' +
-        (c.id === S.cur ? ' selected' : '') +
-        '>' +
-        esc(carName(c)) +
-        '</option>',
-    )
-    .join('');
   $('carShown').textContent = carName(curCar());
   renderGarage();
 }
+// A tap on the car's name in the top bar: the wheel of the cars, to follow another one.
+$('carBtn').onclick = () =>
+  picker({
+    icon: 'car',
+    title: 'car_label',
+    labels: S.cars.map(carName),
+    sel: Math.max(0, S.cars.indexOf(curCar())),
+    loop: false,
+    onOk: i => chooseCar(S.cars[i].id),
+  });
 // One line of the garage: a button that chooses the car (icon, or a check mark for the car followed
 // by the other tabs; name; usual fuel and number of records), then the pencil that opens its form.
 function garageRow(c) {
@@ -2358,38 +2216,15 @@ function renderGarage() {
   list.querySelectorAll('.pick').forEach(b => (b.onclick = () => chooseCar(b.dataset.id)));
   list.querySelectorAll('.edit').forEach(b => (b.onclick = () => openCarForm(b.dataset.id)));
 }
-// Usual fuel of the car form: a field button that opens the wheel (value kept in its value
-// attribute, like the purchase category).
-function setCarFuel(v) {
-  $('carFuel').value = v;
-  $('carFuel').textContent = fuelLabel(v);
-}
-$('carFuel').onclick = () =>
-  picker({
-    icon: 'pump',
-    title: 'car_fuel',
-    labels: FUELV.map(fuelLabel),
-    sel: Math.max(0, FUELV.indexOf($('carFuel').value)),
-    loop: false,
-    onOk: i => setCarFuel(FUELV[i]),
-  });
-// Advanced options: how often the insurance is paid, 'y' (per year) or 'm' (per month). A field
-// button that opens the wheel, like the usual fuel.
+// Usual fuel of the car form.
+const setCarFuel = wheelField('carFuel', { values: FUELV, label: fuelLabel, icon: 'pump', title: 'car_fuel' });
+// Advanced options: how often the insurance is paid, 'y' (per year) or 'm' (per month). The new car
+// of "Buying a new car" (Stats) has the same field (setPlanInsPer()).
 const INS_PER = ['y', 'm'];
 const insPerLabel = v => tx(v === 'm' ? 'per_month' : 'per_year');
-function setInsPer(v) {
-  $('carInsPer').value = v;
-  $('carInsPer').textContent = insPerLabel(v);
-}
-$('carInsPer').onclick = () =>
-  picker({
-    icon: 'money',
-    title: 'car_ins_per',
-    labels: INS_PER.map(insPerLabel),
-    sel: Math.max(0, INS_PER.indexOf($('carInsPer').value)),
-    loop: false,
-    onOk: i => setInsPer(INS_PER[i]),
-  });
+const insPerField = (id, onChange) =>
+  wheelField(id, { values: INS_PER, label: insPerLabel, icon: 'money', title: 'car_ins_per', onChange });
+const setInsPer = insPerField('carInsPer');
 // Fill the advanced options of the form from car c (empty for a new car). The section is
 // unfolded when the car already has one of them, folded otherwise.
 function fillCarAdvanced(c) {
@@ -2441,8 +2276,7 @@ function closeCarForm() {
 // After a change of the cars: save, redraw, back to the list.
 function carsChanged() {
   closeCarForm();
-  persist();
-  render();
+  commit();
   applyCarDefaults();
 }
 // Make car id the one followed by every tab (fill-ups, purchases, stats…): from the selector of the
@@ -2450,11 +2284,9 @@ function carsChanged() {
 function chooseCar(id) {
   if (!S.cars.some(c => c.id === id)) return;
   S.cur = id;
-  persist();
-  render();
+  commit();
   applyCarDefaults();
 }
-$('car').onchange = () => chooseCar($('car').value);
 $('carAdd').onclick = () => openCarForm(null);
 $('carCancel').onclick = closeCarForm;
 // Save the form: the name is required and must be unique, the advanced options are optional.
@@ -2510,13 +2342,6 @@ $('carDel').onclick = () => {
 
 // Number of days from date a to date b (YYYY-MM-DD). Noon avoids daylight saving surprises.
 const dayDiff = (a, b) => Math.round((new Date(b + 'T12:00:00') - new Date(a + 'T12:00:00')) / 864e5);
-// Date n days before today, as YYYY-MM-DD.
-function daysAgo(n) {
-  const d = new Date();
-  d.setDate(d.getDate() - n);
-  const p = x => String(x).padStart(2, '0');
-  return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate());
-}
 // Consumption: displayed unit <-> L/100 km. The mpg <-> L/100 km formula is its own inverse.
 const consSwap = v => (UNIT === 'km' ? v : (100 * (UNIT === 'us' ? USGAL : IMPGAL)) / (v * MI));
 // Fuel price: per displayed volume (litre or US gallon) <-> per litre.
@@ -2553,24 +2378,11 @@ function durTxt(m) {
   return tx(y && mo ? 'dur_ym' : y ? 'dur_y' : 'dur_m', { y, m: mo });
 }
 
-// Insurance period of the new car: a field button that opens the wheel (per year / per month).
-function setPlanInsPer(v) {
-  $('pInsPer').value = v;
-  $('pInsPer').textContent = insPerLabel(v);
-}
-$('pInsPer').onclick = () =>
-  picker({
-    icon: 'money',
-    title: 'car_ins_per',
-    labels: INS_PER.map(insPerLabel),
-    sel: Math.max(0, INS_PER.indexOf($('pInsPer').value)),
-    loop: false,
-    onOk: i => {
-      setPlanInsPer(INS_PER[i]);
-      S.plan.insPer = INS_PER[i];
-      planChanged();
-    },
-  });
+// Insurance period of the new car (per year / per month), saved as the user chooses it.
+const setPlanInsPer = insPerField('pInsPer', v => {
+  S.plan.insPer = v;
+  planChanged();
+});
 
 // Fill the card from S.plan, in the units chosen by the user. Distance per year shows the suggestion
 // of the app (from the fill-ups) when the user has not typed a value; the note under the field tells
@@ -2704,9 +2516,7 @@ let stKey = '';
 // Turn the connection on or off (and tell the Android side, which enforces it).
 function setOnline(on) {
   ONLINE = !!on;
-  try {
-    localStorage.setItem(OK_KEY, ONLINE ? '1' : '0');
-  } catch (e) {}
+  setPref(OK_KEY, ONLINE ? '1' : '0');
   if (NA && typeof NA.setOnline === 'function') NA.setOnline(ONLINE);
   renderStations();
   if (ONLINE) refreshStations(true);
@@ -2884,7 +2694,7 @@ function renderStations() {
     ? stationsByPrice(key)
         .map(({ st, i }) => stationRow(st, i, key, fuel, best))
         .join('')
-    : '<div class="empty">' + esc(tx('st_none')) + '</div>';
+    : emptyHtml('st_none');
   $('st-list')
     .querySelectorAll('.del')
     .forEach(b => (b.onclick = () => delClick('stations', +b.dataset.i, b)));
@@ -2946,53 +2756,36 @@ function stationChart(fuel, key) {
     .map(s => `<span><i style="background:${s.color}"></i><span>${esc(s.name)}</span></span>`)
     .join('');
   if (mine.length < 2 && !sts.length) {
-    box.innerHTML = '<div class="empty">' + esc(tx('st_need2')) + '</div>';
+    box.innerHTML = emptyHtml('st_need2');
     return;
   }
-  const now = Date.now(),
-    all = mine.concat(...sts.map(s => s.pts)),
+  const all = mine.concat(...sts.map(s => s.pts)),
     t0 = Math.min(...all.map(x => x[0])),
-    t1 = Math.max(now, ...all.map(x => x[0]));
-  const vs = all.map(x => priceOut(x[1])),
-    lo = Math.min(...vs),
-    hi = Math.max(...vs),
-    pad = (hi - lo > 1e-6 ? hi - lo : 0.1) * 0.15;
-  const W = 600,
-    H = 220,
+    t1 = Math.max(Date.now(), ...all.map(x => x[0])),
+    vs = all.map(x => priceOut(x[1]));
+  const H = 220,
     m = { l: 60, r: 12, t: 14, b: 34 },
-    iw = W - m.l - m.r,
-    ih = H - m.t - m.b;
-  const tk = niceTicks(lo - pad, hi + pad, 4),
-    y0 = tk[0],
-    y1 = tk[tk.length - 1];
-  const X = t => m.l + (iw * (t - t0)) / (t1 - t0 || 1),
-    Y = v => m.t + ih * (1 - (priceOut(v) - y0) / (y1 - y0));
-  let s = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc($('stChartT').textContent)}">`;
-  tk.forEach(v => {
-    s += `<line class="grid" x1="${m.l}" x2="${W - m.r}" y1="${Y(priceIn(v))}" y2="${Y(priceIn(v))}"/>`;
-    s += `<text x="${m.l - 6}" y="${Y(priceIn(v)) + 4}" text-anchor="end">${fmt(v, 2)}</text>`;
-  });
+    iw = CHART_W - m.l - m.r,
+    // the axis is in the displayed unit (per litre or per gallon), the prices are kept per litre
+    sc = chartScale(paddedTicks(Math.min(...vs), Math.max(...vs), 0.1), m, H),
+    X = t => m.l + (iw * (t - t0)) / (t1 - t0 || 1),
+    Y = v => sc.Y(priceOut(v));
+  let s = chartStart(H, m, sc, v => fmt(v, 2), $('stChartT').textContent);
+  // each station as steps: a price holds until the next change, the last one until now
   sts.forEach(st => {
     let d = '';
-    st.pts.forEach((x, i) => (d += (i ? `H${X(x[0])}V${Y(x[1])}` : `M${X(x[0])},${Y(x[1])}`)));
-    d += `H${X(t1)}`;
-    s += `<path d="${d}" fill="none" stroke="${st.color}" stroke-width="2" stroke-linejoin="round"/>`;
+    st.pts.forEach((x, i) => (d += i ? `H${X(x[0])}V${Y(x[1])}` : `M${X(x[0])},${Y(x[1])}`));
+    s += `<path class="line" d="${d}H${X(t1)}" stroke="${st.color}"/>`;
   });
   if (mine.length) {
-    s += `<polyline fill="none" stroke="var(--s1)" stroke-width="2" stroke-linejoin="round" points="${mine.map(x => X(x[0]) + ',' + Y(x[1])).join(' ')}"/>`;
-    mine.forEach(x => (s += `<circle cx="${X(x[0])}" cy="${Y(x[1])}" r="3.5" fill="var(--s1)" stroke="var(--surf)" stroke-width="1.5"/>`));
+    s += `<polyline class="line s1" points="${mine.map(x => X(x[0]) + ',' + Y(x[1])).join(' ')}"/>`;
+    mine.forEach(x => (s += `<circle class="dot s1 small" cx="${X(x[0])}" cy="${Y(x[1])}" r="3.5"/>`));
   }
-  // local date "YYYY-MM-DD" of a time
-  const day = t => {
-    const d = new Date(t),
-      p = n => String(n).padStart(2, '0');
-    return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate());
-  };
+  const day = t => isoDay(new Date(t));
   s += `<text x="${m.l}" y="${H - 6}" text-anchor="start">${sd(day(t0))}</text>`;
-  s += `<text x="${W - m.r}" y="${H - 6}" text-anchor="end">${sd(day(t1))}</text>`;
-  s += `<line id="c3v" y1="${m.t}" y2="${m.t + ih}" stroke="var(--on-surf-v)" stroke-width="1" style="display:none"/></svg><div class="tip"></div>`;
-  box.innerHTML = s;
-  const svg = box.querySelector('svg'),
+  s += `<text x="${CHART_W - m.r}" y="${H - 6}" text-anchor="end">${sd(day(t1))}</text>`;
+  s += cursorLine('c3v', m, sc);
+  const svg = chartPut(box, s),
     vl = svg.querySelector('#c3v');
   // price of a series at time t: the last point at or before t
   const at = (pts, t) => {
@@ -3001,25 +2794,18 @@ function stationChart(fuel, key) {
     return v;
   };
   const move = e => {
-    const r = svg.getBoundingClientRect(),
-      px = Math.max(m.l, Math.min(W - m.r, ((e.clientX - r.left) / r.width) * W)),
+    const { x, r } = chartX(e, svg),
+      px = Math.max(m.l, Math.min(CHART_W - m.r, x)),
       t = t0 + ((px - m.l) / iw) * (t1 - t0);
     vl.setAttribute('x1', px);
     vl.setAttribute('x2', px);
-    vl.style.display = '';
+    vl.classList.remove('hide');
     const line = (name, v) => (v === null ? '' : `<br>${esc(name)} : ${stPrice(v)}`);
-    tipShow(
-      box,
-      `<b>${fdate(day(t))}</b>` + line(tx('st_mine'), at(mine, t)) + sts.map(st => line(st.name, at(st.pts, t))).join(''),
-      px,
-      W,
-      r,
-    );
+    const html =
+      `<b>${fdate(day(t))}</b>` + line(tx('st_mine'), at(mine, t)) + sts.map(st => line(st.name, at(st.pts, t))).join('');
+    tipShow(box, html, px, r);
   };
-  wireTip(svg, move, () => {
-    vl.style.display = 'none';
-    box.querySelector('.tip').style.display = 'none';
-  });
+  wireTip(svg, move, chartHide(box, [vl]));
 }
 
 // ================================================================================================
@@ -3049,35 +2835,22 @@ let map = null, // the Leaflet map, created the first time it is shown
 // drawn again, so the window of a station stays open while new answers arrive (see mapDraw()).
 const mapMarkers = new Map();
 
-// Load Leaflet (script and style) once; resolves when it is ready.
-let leafletLoading = null;
+// Load Leaflet (style, then script) once; resolves when it is ready.
 function loadLeaflet() {
   if (window.L) return Promise.resolve();
-  if (!leafletLoading) {
-    leafletLoading = new Promise((ok, ko) => {
-      const css = document.createElement('link');
-      css.rel = 'stylesheet';
-      css.href = 'vendor/leaflet.css';
-      document.head.appendChild(css);
-      const js = document.createElement('script');
-      js.src = 'vendor/leaflet.js';
-      js.onload = ok;
-      js.onerror = () => {
-        leafletLoading = null;
-        ko(new Error('leaflet'));
-      };
-      document.head.appendChild(js);
-    });
+  if (!document.querySelector('link[href="vendor/leaflet.css"]')) {
+    const css = document.createElement('link');
+    css.rel = 'stylesheet';
+    css.href = 'vendor/leaflet.css';
+    document.head.appendChild(css);
   }
-  return leafletLoading;
+  return loadScript('vendor/leaflet.js');
 }
 
 // Where the map opens: the last view, else around the followed stations, else all of France.
 function mapStartView() {
-  try {
-    const v = JSON.parse(localStorage.getItem(MAP_VIEW_KEY));
-    if (Array.isArray(v) && v.length === 3 && v.every(x => typeof x === 'number')) return v;
-  } catch (e) {}
+  const v = prefJson(MAP_VIEW_KEY, null);
+  if (Array.isArray(v) && v.length === 3 && v.every(x => typeof x === 'number')) return v;
   const pts = S.stations.filter(st => typeof st.lat === 'number');
   if (!pts.length) return MAP_HOME;
   const avg = k => pts.reduce((a, st) => a + st[k], 0) / pts.length;
@@ -3086,9 +2859,7 @@ function mapStartView() {
 // Remember the view, for the next time the map opens.
 function mapSaveView() {
   const c = map.getCenter();
-  try {
-    localStorage.setItem(MAP_VIEW_KEY, JSON.stringify([+c.lat.toFixed(5), +c.lng.toFixed(5), map.getZoom()]));
-  } catch (e) {}
+  setPref(MAP_VIEW_KEY, JSON.stringify([+c.lat.toFixed(5), +c.lng.toFixed(5), map.getZoom()]));
 }
 // The line under the map: how many stations, or what to do.
 const mapNote = t => ($('stMapNote').textContent = t);
@@ -3355,19 +3126,13 @@ let tourState = null, // { base, seen: ['start.car', …] }, saved in TOUR_KEY
   tourFollow = 0; // timer keeping the bubble on its element while the page settles
 
 // Read and save what this device has seen of the tour.
-function tourSave() {
-  try {
-    localStorage.setItem(TOUR_KEY, JSON.stringify(tourState));
-  } catch (e) {}
-}
+const tourSave = () => setPref(TOUR_KEY, JSON.stringify(tourState));
 // At startup: newInstall = the first-launch screens are shown (nothing known about this device).
 // A device without tour state but with a known language had the app before the tour existed: it
 // knows the app as of TOUR_VERSION, so it is only shown later additions.
 function tourInit(newInstall) {
-  try {
-    const t = JSON.parse(localStorage.getItem(TOUR_KEY));
-    if (t && typeof t.base === 'number' && Array.isArray(t.seen)) tourState = t;
-  } catch (e) {}
+  const t = prefJson(TOUR_KEY, null);
+  if (t && typeof t.base === 'number' && Array.isArray(t.seen)) tourState = t;
   if (!tourState) {
     tourState = { base: newInstall ? 0 : TOUR_VERSION, seen: [] };
     tourSave();
@@ -3567,6 +3332,39 @@ $('sxGo').onclick = () => {
   showTab('fuel');
   showFuelPart('buys');
 };
+// Android's Back button (MainActivity.onBackPressed()): closes what is on top, one step at a time:
+// the guided tour, the wheel (its Cancel / Back button), a dialog, the window of a station on the
+// map, the car form, the Purchases part, then another tab goes back to Fill-ups. Returns true when
+// something was closed, false to let Android leave the app (on Fill-ups, the language screen of the
+// first launch, or the backup folder screen that the first launch needs).
+window.onBack = function () {
+  const open = id => !$(id).classList.contains('hide');
+  if (tourRun) tourSkip();
+  else if (open('picker')) $('pk-cancel').click();
+  else if (open('dlg')) dlgBack ? dlgBack.click() : $('dlg').classList.add('hide');
+  else if (open('lang') || setupMode) return false;
+  else if ([...mapMarkers.values()].some(mk => mk.isPopupOpen())) map.closePopup();
+  else if (open('carForm')) closeCarForm();
+  else if (tabShown() === 'fuel' && open('buys')) showFuelPart('fill');
+  else if (tabShown() !== 'fuel') showTab('fuel');
+  else return false;
+  return true;
+};
+// The date fields of the forms show today's date. When the app comes back after midnight (Android
+// keeps it in memory), the ones still on the old "today" move to the new one; a date chosen by
+// the user stays.
+let formDay = '';
+function refreshFormDates() {
+  const t = today();
+  ['fd', 'bd'].forEach(id => {
+    if (!$(id).value || $(id).value === formDay) $(id).value = t;
+  });
+  formDay = t;
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') refreshFormDates();
+});
+
 // Keyboard open (body.kb hides the bottom bar): while a field that is typed into has the focus.
 // Date fields, switches (checkboxes) and file inputs open no keyboard.
 const typesIn = e => !!e && /^(INPUT|TEXTAREA)$/.test(e.tagName) && !/^(date|checkbox|radio|file)$/.test(e.type);
@@ -3585,21 +3383,18 @@ document.addEventListener('focusout', () =>
 // ================================================================================================
 
 // Load the settings and the data, then draw the app. Order of the data sources:
-// konso.json in the chosen folder (Android) if readable, else the localStorage copy.
+// konso.json in the chosen folder (Android) if readable, else the localStorage copy. The copy wins
+// when it holds changes that were not written to the file yet (UNSAVED: the app was closed before
+// the write, or the write failed): the file is then written again from it.
 function init() {
-  let saved = null;
-  try {
-    saved = localStorage.getItem(LK);
-  } catch (e) {}
-  try {
-    const u = localStorage.getItem(UK),
-      m = localStorage.getItem(MK),
-      t = localStorage.getItem(TK);
-    if (UNITS.includes(u)) UNIT = u;
-    if (MONEY.includes(m)) MONEYC = m;
-    if (THEMES.includes(t)) THEME = t;
-    ONLINE = localStorage.getItem(OK_KEY) === '1';
-  } catch (e) {}
+  const saved = pref(LK),
+    u = pref(UK),
+    m = pref(MK),
+    t = pref(TK);
+  if (UNITS.includes(u)) UNIT = u;
+  if (MONEY.includes(m)) MONEYC = m;
+  if (THEMES.includes(t)) THEME = t;
+  ONLINE = pref(OK_KEY) === '1';
   applyTheme(THEME);
   syncInsets();
   // the Android side blocks the internet unless told otherwise: keep it in step with the switch
@@ -3612,17 +3407,7 @@ function init() {
   if (c) S = norm(c);
   if (NA) {
     folder = String(NA.folderName() || '');
-    if (folder) {
-      try {
-        const d = readFileData();
-        if (d) {
-          S = norm(d);
-          cacheSave();
-        } else if (S.fuel.length || S.buys.length) writeOut();
-      } catch (e) {
-        status(tx('st_keep'));
-      }
-    }
+    if (folder) loadFolder(!!c && !!pref(UNSAVED));
   }
   setupMode = !!NA && !folder;
   render();
@@ -3632,8 +3417,19 @@ function init() {
   // the Android app without a folder yet, it ends back on the folder screen
   if (known) tourWhenIdle(() => tourStart('start') || tourSoon());
 }
-$('fd').value = today();
-$('bd').value = today();
+// Startup with a backup folder: take konso.json, unless the localStorage copy is newer (unsaved);
+// then, or when there is no file yet, write the file from the app's data. A file that cannot be
+// read is left as it is: the app keeps its copy and says so.
+function loadFolder(unsaved) {
+  try {
+    const d = unsaved ? null : readFileData();
+    if (d) useFileData(d);
+    else if (unsaved || S.fuel.length || S.buys.length) writeOut(unsaved);
+  } catch (e) {
+    status(tx('st_keep'));
+  }
+}
+refreshFormDates();
 init();
 initWeb();
 initScan();

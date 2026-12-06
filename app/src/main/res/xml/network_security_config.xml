@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
-    <!-- Autorise uniquement le serveur local de l'appli (127.0.0.1) en HTTP. -->
+    <!-- Plain HTTP is allowed only for the app's own pages, at 127.0.0.1 (MainActivity). -->
     <domain-config cleartextTrafficPermitted="true">
         <domain includeSubdomains="false">127.0.0.1</domain>
     </domain-config>

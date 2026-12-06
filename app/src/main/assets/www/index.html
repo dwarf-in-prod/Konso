@@ -35,13 +35,12 @@
         </svg>
         <span class="appname">Konso</span>
       </div>
-      <!-- The name of the selected car is shown centered with its arrow (#carShown); the native menu
-           (#car) lies invisible on top of the whole area and opens when it is tapped. -->
+      <!-- The name of the selected car, centered with its arrow (#carShown): a tap opens the wheel of
+           the cars (carBtn in app.js). -->
       <div class="carsel">
-        <span class="cur"
+        <button type="button" class="cur" id="carBtn" data-i18n-title="car_label"
           ><span id="carShown"></span><svg class="i" viewBox="0 0 24 24"><path d="M7 10l5 5 5-5z" /></svg
-        ></span>
-        <select id="car" data-i18n-title="car_label"></select>
+        ></button>
         <span class="tabname" data-i18n="nav_garage"></span>
       </div>
       <button class="icon" id="setBtn" data-i18n-title="nav_settings">
@@ -659,10 +658,11 @@
       </div>
     </div>
 
-    <!-- Texts, receipt parser, OCR engine, then the app itself (it starts at the end of app.js) -->
+    <!-- Texts, data model, receipt parser, then the app itself (it starts at the end of app.js) -->
     <script src="i18n.js"></script>
+    <script src="model.js"></script>
     <script src="parse.js"></script>
-    <script src="vendor/tesseract.min.js"></script>
+    <!-- vendor/tesseract.min.js (OCR) and vendor/leaflet.js (map) are loaded when first needed -->
     <script src="app.js"></script>
   </body>
 </html>
