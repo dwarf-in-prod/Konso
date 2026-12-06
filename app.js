@@ -979,6 +979,11 @@ $('sv-import').onclick = () => {
 // (news_<version>_<n> in i18n.js). Before each release, add its version at the top of NEWS with
 // its texts in the 10 languages, and its date.
 const NEWS = [
+  {
+    v: '2.21',
+    d: '2026-12-06',
+    items: [['better', 'news_221_1'], ['new', 'news_221_2'], ['better', 'news_221_3'], ['fix', 'news_221_4']],
+  },
   { v: '2.20', d: '2026-11-23', items: [['new', 'news_220_1'], ['fix', 'news_220_2']] },
   {
     v: '2.19',
