@@ -73,7 +73,8 @@
     return out;
   }
 
-// First valid date (DD/MM/YYYY, DD.MM.YY...) that is not in the future, as YYYY-MM-DD.
+// First valid date (DD/MM/YYYY, DD.MM.YY...) that is not in the future, as YYYY-MM-DD. A date that
+// does not exist (31/02) is skipped: Date would silently move it to the next month.
   function findDate(text) {
     const re = /\b(0?[1-9]|[12]\d|3[01])\s?[\/.\-]\s?(0?[1-9]|1[0-2])\s?[\/.\-]\s?(\d{4}|\d{2})\b/g;
     let m;
@@ -82,7 +83,8 @@
       let y = +m[3];
       if (y < 100) y += 2000;
       const d = new Date(y, +m[2] - 1, +m[1]);
-      if (d.getFullYear() !== y || d.getTime() > now || y < 2000) continue;
+      const real = d.getFullYear() === y && d.getMonth() === +m[2] - 1 && d.getDate() === +m[1];
+      if (!real || d.getTime() > now || y < 2000) continue;
       return y + '-' + String(m[2]).padStart(2, '0') + '-' + String(m[1]).padStart(2, '0');
     }
     return null;
