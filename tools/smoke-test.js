@@ -117,7 +117,7 @@ const ok = (c, m) => {
     ),
     'async write done, unsaved cleared',
   );
-  ok(await page.evaluate(() => !/\n  /.test(window.__file)), 'compact json');
+  ok(await page.evaluate(() => !/\n {2}/.test(window.__file)), 'compact json');
   // Back button
   await page.evaluate(() => showTab('stats'));
   ok(await page.evaluate(() => onBack() === true && tabShown() === 'fuel'), 'back: stats -> fuel');
