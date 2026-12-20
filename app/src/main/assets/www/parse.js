@@ -76,7 +76,7 @@
 // First valid date (DD/MM/YYYY, DD.MM.YY...) that is not in the future, as YYYY-MM-DD. A date that
 // does not exist (31/02) is skipped: Date would silently move it to the next month.
   function findDate(text) {
-    const re = /\b(0?[1-9]|[12]\d|3[01])\s?[\/.\-]\s?(0?[1-9]|1[0-2])\s?[\/.\-]\s?(\d{4}|\d{2})\b/g;
+    const re = /\b(0?[1-9]|[12]\d|3[01])\s?[/.-]\s?(0?[1-9]|1[0-2])\s?[/.-]\s?(\d{4}|\d{2})\b/g;
     let m;
     const now = Date.now() + 86400000;
     while ((m = re.exec(text))) {
@@ -138,16 +138,16 @@
           break;
         }
     let place = null;
-    const pm = text.match(/\b(\d{5})\s+([A-ZÀ-Ÿ][A-ZÀ-Ÿ' \-]{2,30})/);
+    const pm = text.match(/\b(\d{5})\s+([A-ZÀ-Ÿ][A-ZÀ-Ÿ' -]{2,30})/);
     if (pm) place = pm[1] + ' ' + pm[2].replace(/\s+/g, ' ').trim();
     let name = brand;
     if (!name) {
       const l = lines
         .slice(0, 3)
-        .find(x => (x.match(/[A-Za-zÀ-ÿ]/g) || []).length >= 4 && !/\d{2}[\/.]\d{2}/.test(x));
+        .find(x => (x.match(/[A-Za-zÀ-ÿ]/g) || []).length >= 4 && !/\d{2}[/.]\d{2}/.test(x));
       if (l)
         name = l
-          .replace(/[^A-Za-zÀ-ÿ0-9' \-]/g, '')
+          .replace(/[^A-Za-zÀ-ÿ0-9' -]/g, '')
           .trim()
           .slice(0, 40);
     }
