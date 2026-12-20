@@ -354,6 +354,7 @@ function payload() {
 function cacheSave() {
   setPref(LS, JSON.stringify(S));
 }
+// The copy of the data kept in localStorage, or null if there is none or it is not Konso data.
 function cacheLoad() {
   const v = prefJson(LS, null);
   return validData(v) ? v : null;
@@ -691,6 +692,7 @@ const unitsWheel = o =>
     sub: i => tx('u_' + UNITS[i]),
     ...o,
   });
+// The currency wheel (the note under it says the currency only changes the symbol shown).
 const moneyWheel = o =>
   picker({
     icon: 'money',
@@ -739,6 +741,7 @@ let obUnit = null,
   obTheme = null;
 // Options shared by the three steps: their number, and Back / Next instead of Cancel / Confirm.
 const obStep = n => ({ step: 'step' + n, ok: 'next', cancel: 'back' });
+// First launch, step 2: the units (miles by default in English). Back returns to the language.
 function onboardUnits() {
   unitsWheel({
     ...obStep(2),
@@ -751,6 +754,7 @@ function onboardUnits() {
     },
   });
 }
+// First launch, step 3: the currency (suggested from the language). Back returns to the units.
 function onboardMoney() {
   moneyWheel({
     ...obStep(3),
@@ -800,6 +804,7 @@ function setUnit(u, store) {
   if (store) setPref(UK, UNIT);
   refreshAll();
 }
+// Change the currency (EUR if unknown); store = remember the choice.
 function setMoney(m, store) {
   MONEYC = MONEY.includes(m) ? m : 'EUR';
   if (store) setPref(MK, MONEYC);
